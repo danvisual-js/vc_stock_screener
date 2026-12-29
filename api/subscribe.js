@@ -57,6 +57,8 @@ async function sendMail(to, subject, html) {
 module.exports = async function handler(req, res) {
   // beta signup shares this function (POST /api/subscribe?kind=beta) to stay within the 12-function Hobby limit
   if (/[?&]kind=beta\b/.test(req.url || "")) return waitlist(req, res);
+  // paper-trading account sync shares this function too
+  if (/[?&]kind=paper\b/.test(req.url || "")) return require("./_paper")(req, res);
   const corsOk = require("./_access").cors(req, res, "GET, POST, OPTIONS");
   if (req.method === "OPTIONS") return res.status(corsOk ? 200 : 403).end();
 

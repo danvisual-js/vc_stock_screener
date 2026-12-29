@@ -80,3 +80,12 @@ begin
 end $$;
 revoke all on function public.rl_take(text, integer, integer) from public, anon, authenticated;
 grant execute on function public.rl_take(text, integer, integer) to service_role;
+
+
+-- Paper trading accounts (synced by access code) ---------------------------------
+create table if not exists public.paper_accounts (
+  id          text primary key,            -- "c:" + access code
+  data        jsonb not null,
+  updated_at  timestamptz not null default now()
+);
+alter table public.paper_accounts enable row level security;

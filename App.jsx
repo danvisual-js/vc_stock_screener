@@ -163,14 +163,9 @@ function AlertListModal({T,onClose}){
    MARKET SESSION DETECTION
 ════════════════════════════════════════════════════ */
 function getMarketSession(){
-  const et=new Date(Date.now()+(-4)*3600000+new Date().getTimezoneOffset()*60000);
-  const d=et.getDay(),h=et.getHours(),m=et.getMinutes(),mins=h*60+m;
-  if(d===0||d===6)return"closed";
-  if(mins<4*60)return"closed";
-  if(mins<9*60+30)return"pre";
-  if(mins<16*60)return"open";
-  if(mins<20*60)return"after";
-  return"closed";
+  // DST-aware (US Eastern); weekends closed
+  const r=marketSession();
+  return r==="reg"?"open":r==="post"?"after":r;
 }
 const SESSION_CFG={open:{label:"Market Open",color:"#00D084"},pre:{label:"Pre-Market",color:"#F59E0B"},after:{label:"After Hours",color:"#60A5FA"},closed:{label:"Market Closed",color:"#64748B"}};
 
@@ -628,7 +623,47 @@ function detectSignals(data){
     if(p.bbUpper!=null&&c.bbUpper!=null&&p.close>=p.bbUpper&&c.close<c.bbUpper)
       s.push({i,dir:"sell",type:"BB",label:"BB Upper Reject"});
   }
+  // Heavy volume: a bar trading >2.5x its 20-bar average, read by direction
+  for(let i=20;i<data.length;i++){
+    let sum=0;for(let k=i-20;k<i;k++)sum+=data[k].volume||0;const avg=sum/20;
+    const c=data[i];if(!avg||!c.volume||c.volume<avg*2.5)continue;
+    const rng=(c.high-c.low)||1,pos=(c.close-c.low)/rng;
+    if(c.close<c.open&&pos<0.45)s.push({i,dir:"sell",type:"VOL",label:"Heavy selling volume"});
+    else if(c.close>c.open&&pos>0.55)s.push({i,dir:"buy",type:"VOL",label:"Heavy buying volume"});
+  }
   return s;
+}
+
+// Automatic trend lines: long-term + short-term trend (log regression) and swing-pivot support / resistance
+function autoTrends(data){
+  const n=data.length;if(n<12)return[];
+  const out=[];
+  const fit=(a,b)=>{ // regression of ln(close) over [a,b]
+    let sx=0,sy=0,sxx=0,sxy=0,m=0;
+    for(let i=a;i<=b;i++){const y=Math.log(Math.max(data[i].close,1e-6));sx+=i;sy+=y;sxx+=i*i;sxy+=i*y;m++;}
+    const den=m*sxx-sx*sx;if(!den)return null;
+    const k=(m*sxy-sx*sy)/den,c=(sy-k*sx)/m;return{k,c,a,b};
+  };
+  const pts=(f)=>{const o=[];const cnt=Math.min(40,f.b-f.a+1);for(let j=0;j<cnt;j++){const i=f.a+(f.b-f.a)*j/Math.max(1,cnt-1);o.push({i,p:Math.exp(f.k*i+f.c)});}return o;};
+  const mk=(kind,f,color,name)=>{if(!f)return;const pc=(Math.exp(f.k*(f.b-f.a))-1)*100;out.push({kind,pts:pts(f),color,name,pc,up:f.k>=0,w:kind==="long"?1.8:1.5,dash:kind==="long"?"7,4":"2,3"});};
+  mk("long",fit(0,n-1),"#38BDF8","Long-term");
+  const sn=Math.max(8,Math.round(n*0.2));
+  if(n>=24)mk("short",fit(n-sn,n-1),"#E879F9","Short-term");
+  // swing pivots
+  const kk=Math.max(2,Math.round(n/45));const hi=[],lo=[];
+  for(let i=kk;i<n-kk;i++){
+    let isH=true,isL=true;
+    for(let j=i-kk;j<=i+kk;j++){if(data[j].high>data[i].high)isH=false;if(data[j].low<data[i].low)isL=false;}
+    if(isH)hi.push(i);if(isL)lo.push(i);
+  }
+  const line=(ix,key,kind,color,name)=>{
+    if(ix.length<2)return;const i2=ix[ix.length-1],i1=ix[ix.length-2];
+    if(i2-i1<3)return;const p1=data[i1][key],p2=data[i2][key],m=(p2-p1)/(i2-i1);
+    out.push({kind,pts:[{i:i1,p:p1},{i:n-1,p:p2+m*(n-1-i2)}],color,name:name+(m>0?" ↗":" ↘"),pc:null,up:m>0,w:1.3,dash:""});
+  };
+  line(lo,"low","support","#22C55E","Support line");
+  line(hi,"high","resistance","#EF4444","Resistance line");
+  return out;
 }
 
 async function callClaude(userMsg,system){
@@ -710,6 +745,7 @@ async function fetchYFQuotes(symbols){
 const YF_TF={
   // intraday: prePost=true extends hours 4am–8pm ET
   // Only valid YF ranges: 1d 5d 1mo 3mo 6mo 1y 2y 5y 10y ytd max
+  "1D": {interval:"5m",  range:"1d",  prePost:true,  barMin:5},
   "1m": {interval:"1m",  range:"1d",  prePost:true,  barMin:1},
   "5m": {interval:"5m",  range:"5d",  prePost:true,  barMin:5},
   "15m":{interval:"15m", range:"1mo", prePost:true,  barMin:15},
@@ -722,9 +758,27 @@ const YF_TF={
   "3M": {interval:"1d",  range:"3mo", prePost:false, barMin:1440},
   "6M": {interval:"1d",  range:"6mo", prePost:false, barMin:1440},
   "1Y": {interval:"1d",  range:"1y",  prePost:false, barMin:1440},
+  "5Y": {interval:"1wk", range:"5y",  prePost:false, barMin:10080},
+  "ALL":{interval:"1mo", range:"max", prePost:false, barMin:43200},
 };
 
 // Real OHLCV chart bars from Yahoo Finance
+const PREV_CLOSE={}; // symbol → previous session close (from Yahoo chart meta)
+// US Eastern offset from UTC in seconds for a unix timestamp (handles daylight saving)
+function etOffSec(t){
+  const y=new Date(t*1000).getUTCFullYear();
+  const nth=(m,dow,n)=>{const d=new Date(Date.UTC(y,m,1));return 1+((7+dow-d.getUTCDay())%7)+(n-1)*7;};
+  const start=Date.UTC(y,2,nth(2,0,2),7)/1000,end=Date.UTC(y,10,nth(10,0,1),6)/1000;
+  return t>=start&&t<end?4*3600:5*3600;
+}
+// 'pre' | 'reg' | 'post' | 'closed' for a moment in time
+function marketSession(tsSec){
+  const t=tsSec||Math.floor(Date.now()/1000);
+  const e=t-etOffSec(t);const dow=new Date(e*1000).getUTCDay();
+  const m=Math.floor((e%86400)/60);
+  if(dow===0||dow===6)return"closed";
+  if(m>=240&&m<570)return"pre";if(m>=570&&m<960)return"reg";if(m>=960&&m<1200)return"post";return"closed";
+}
 async function fetchYFChart(symbol, tf){
   const cfg=YF_TF[tf]||YF_TF["5m"];
   const {interval,range,prePost,barMin}=cfg;
@@ -737,18 +791,18 @@ async function fetchYFChart(symbol, tf){
     const data=await yfFetch(url);
     const res=data?.chart?.result?.[0];
     if(!res)throw new Error("no result");
+    if(range==="1d"&&res.meta&&res.meta.chartPreviousClose>0)PREV_CLOSE[symbol]=res.meta.chartPreviousClose;
   const ts=res.timestamp||[];
   const q=res.indicators?.quote?.[0]||{};
   const isIntra=barMin<1440;
   const multiDay=range!=="1d";
-  const ET_OFF=4*3600;
   let prevDayStr="";
   const bars=ts.map((t,i)=>{
     const open=q.open?.[i]||0,close=q.close?.[i]||0;
     const high=q.high?.[i]||0,low=q.low?.[i]||0;
     const volume=q.volume?.[i]||0;
     if(!close||!high)return null;
-    const etTs=t-ET_OFF;
+    const etTs=t-etOffSec(t);
     const etH=Math.floor((etTs%86400)/3600);
     const etM=Math.floor((etTs%3600)/60);
     const etMins=etH*60+etM;
@@ -757,7 +811,7 @@ async function fetchYFChart(symbol, tf){
     const dayLabel=d.toLocaleDateString("en-US",{month:"short",day:"numeric"});
     const timeLabel=`${etH===0||etH===12?12:etH%12}:${String(etM).padStart(2,"0")} ${etH<12?"AM":"PM"}`;
     let label;
-    if(!isIntra){label=dayLabel;}
+    if(!isIntra){label=barMin>=10080?d.toLocaleDateString("en-US",{month:"short",year:"2-digit"}):dayLabel;}
     else if(multiDay&&!isExtended&&dayLabel!==prevDayStr){label=dayLabel;}
     else{label=timeLabel;}
     if(!isExtended)prevDayStr=dayLabel;
@@ -809,7 +863,7 @@ async function getChart(sym,tf,opt){
 let PF_TOK=0;
 function prefetchCharts(sym){
   const tok=++PF_TOK;
-  const q=["1Y","15m","1m","1h"];
+  const q=["1Y","5m","15m","1m","1h"];
   const worker=async()=>{while(q.length&&tok===PF_TOK){const t=q.shift();let ok=null;try{ok=await getChart(sym,t);}catch{}if(!ok)break;await new Promise(r=>setTimeout(r,500));}};
   worker();
 }
@@ -820,15 +874,18 @@ const sameBars=(a,b)=>{
 };
 // Zoom-driven resolution ladder (TradingView / Robinhood style)
 function nextRes(tf,dir){
+  if(tf==="ALL")return dir==="in"?"5Y":null;
+  if(tf==="5Y")return dir==="in"?"1Y":"ALL";
   if(DAILY_TFS.includes(tf)){
     if(dir==="in")return"1h";
-    return DAILY_TFS[DAILY_TFS.indexOf(tf)+1]||null;
+    return DAILY_TFS[DAILY_TFS.indexOf(tf)+1]||"5Y";
   }
+  if(tf==="1D")tf="5m";
   if(tf==="4h")return dir==="in"?"30m":"6M";
   const L=["1m","5m","15m","30m","1h"];const i=L.indexOf(tf);if(i<0)return null;
   return dir==="in"?(L[i-1]||null):(L[i+1]||"6M");
 }
-const tfName=t=>DAILY_TFS.includes(t)?"daily":t;
+const tfName=t=>DAILY_TFS.includes(t)?"daily":t==="1D"?"5m":t==="5Y"?"weekly":t==="ALL"?"monthly":t;
 async function fetchPrices(symbols){
   if(!symbols.length)return{};
   // Use today's actual date so Claude knows it must search, not use training data
@@ -1004,6 +1061,7 @@ function genBars(price, chPct, barMin, n){
 
 // Timeframe config — barMin used for findSR threshold + ChartControls grouping
 const TIMEFRAMES={
+  "1D": {barMin:5,   group:"Intraday"},
   "1m": {barMin:1,   group:"Intraday"},
   "5m": {barMin:5,   group:"Intraday"},
   "15m":{barMin:15,  group:"Intraday"},
@@ -1015,11 +1073,13 @@ const TIMEFRAMES={
   "3M": {barMin:1440,group:"History"},
   "6M": {barMin:1440,group:"History"},
   "1Y": {barMin:1440,group:"History"},
+  "5Y": {barMin:10080,group:"History"},
+  "ALL":{barMin:43200,group:"History"},
 };
 
 function getChartData(price,chPct,tf){
   const {barMin}=TIMEFRAMES[tf]||TIMEFRAMES["5m"];
-  const n={"1m":390,"5m":78,"15m":26,"30m":13,"1h":7,"4h":7}[tf]||30;
+  const n={"1D":78,"1m":390,"5m":78,"15m":26,"30m":13,"1h":7,"4h":7}[tf]||30;
   return enrich(genBars(price,chPct,barMin,n));
 }
 
@@ -1059,10 +1119,13 @@ function DailyChange({p,pc,T,size="sm"}){
 }
 
 
-function Sparkline({price,changePct,T,w=80,h=28}){
+function Sparkline({price,changePct,T,w=80,h=28,sym}){
   const isUp=changePct>=0;
-  const pts=useMemo(()=>genSparkline(price,changePct),[price,changePct]);
-  const min=Math.min(...pts),max=Math.max(...pts),rng=max-min||1;
+  const real=sym?peekChart(sym,"1D"):null;
+  const realPts=real&&real.bars.length>12?(()=>{const b=real.bars,st=Math.max(1,Math.ceil(b.length/48));const o=[];for(let i=0;i<b.length;i+=st)o.push(b[i].close);o.push(b[b.length-1].close);return o;})():null;
+  const pcv=price/(1+changePct/100);
+  const pts=useMemo(()=>realPts||genSparkline(price,changePct),[price,changePct,realPts&&realPts.length,realPts&&realPts[realPts.length-1]]);// eslint-disable-line
+  const min=Math.min(...pts,pcv),max=Math.max(...pts,pcv),rng=max-min||1;
   const pad=2;
   const sx=i=>pad+(i/(pts.length-1))*(w-pad*2);
   const sy=v=>h-pad-((v-min)/rng)*(h-pad*2);
@@ -1077,6 +1140,7 @@ function Sparkline({price,changePct,T,w=80,h=28}){
         </linearGradient>
       </defs>
       <path d={`${d} L${sx(pts.length-1)},${h} L${sx(0)},${h} Z`} fill={`url(#sp-${Math.floor(price*10)})`}/>
+      <line x1={pad} x2={w-pad} y1={sy(pcv)} y2={sy(pcv)} stroke={T.textSub} strokeWidth={1} strokeDasharray="3,3" opacity={0.6}/>
       <path d={d} fill="none" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round"/>
     </svg>
   );
@@ -1105,18 +1169,20 @@ function buildVolumeProfile(data, buckets=30){
 }
 
 // CandleChart SVG geometry — module-level so hooks can reference them
-const CC_VW=900,CC_VH=210,CC_PAD={t:8,r:44,b:22,l:54};
+const DEF_CHUNK={"1m":120,"5m":78,"15m":52,"30m":48,"1h":48,"4h":40}; // candles shown by default per timeframe (a readable chunk; scrub or Fit all for the rest)
+const CC_VW=900,CC_VH=210,CC_PAD={t:8,r:66,b:22,l:8};
 const CC_W=CC_VW-CC_PAD.l-CC_PAD.r, CC_H=CC_VH-CC_PAD.t-CC_PAD.b;
 
-function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,showSignals,showVolProfile,symbol,tf,T,chartH=CC_VH,fs=1,big=false,onHover,hideTip,onRes,initWin,canFiner=true,canCoarser=true,onView}){
+function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,showSignals,showVolProfile,symbol,tf,T,chartH=CC_VH,fs=1,big=false,onHover,hideTip,onRes,initWin,canFiner=true,canCoarser=true,onView,showTrends=false,prevClose=0}){
   // 1:1 pixel SVG: width follows the container, height is chartH px, so text stays crisp and readable
   const [boxW,setBoxW]=useState(0);
   const bandH=big?(boxW>0&&boxW<560?82:44):0;
-  const Pad=big?{t:10,r:52,b:26+bandH,l:64}:CC_PAD;
+  const Pad=big?{t:10,r:80,b:26+bandH,l:10}:CC_PAD;
   const VW=boxW>50?boxW:CC_VW, VH=chartH;
   const W=VW-Pad.l-Pad.r, H=VH-Pad.t-Pad.b;
   const F=n=>Math.round(n*1.15*fs*10)/10;
-  const [vS,setVS]=useState(0);
+  const _cn=DEF_CHUNK[tf],_chunk=!!_cn&&data.length>_cn*1.25;
+  const [vS,setVS]=useState(()=>_chunk?data.length-_cn:0);
   const [vE,setVE]=useState(()=>data.length);
   const drag=useRef({on:false,x0:0,s0:0,e0:0});
   // Pinch-to-zoom state (pointer-based, cross-platform)
@@ -1134,6 +1200,8 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
   const vEnd=Math.max(vStart+5,Math.min(vE,data.length));
   const visData=data.slice(vStart,vEnd);
   const isZoomed=vStart>0||vEnd<data.length;
+  const clipId=useRef("tlc"+Math.random().toString(36).slice(2,8)).current;
+  const trends=useMemo(()=>showTrends?autoTrends(data):[],[data,showTrends]);
   // Zoom survives live updates: only a new symbol / timeframe resets (or re-targets) the view
   const ident=symbol+"|"+tf;
   const prevId=useRef(ident),prevLen=useRef(data.length);
@@ -1146,7 +1214,7 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
         let ei=data.length;for(let i=data.length-1;i>=0;i--){if(data[i].ts<=initWin.t1){ei=i+1;break;}}
         if(ei-si>=6){setVS(si);setVE(ei);return;}
       }
-      setVS(0);setVE(data.length);return;
+      {const cn=DEF_CHUNK[tf];if(cn&&data.length>cn*1.25){setVS(data.length-cn);setVE(data.length);}else{setVS(0);setVE(data.length);}}return;
     }
     if(data.length!==pl){
       if(vEnd>=pl){ // pinned to the live edge → follow it
@@ -1191,7 +1259,11 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
   const onMD=(e)=>{if(e.button!==0)return;drag.current={on:true,x0:e.clientX,s0:vStart,e0:vEnd};e.currentTarget.style.cursor="grabbing";};
   const onMM=(e)=>{if(!drag.current.on)return;const rect=divRef.current?.getBoundingClientRect();if(!rect)return;const vis=drag.current.e0-drag.current.s0;const sh=Math.round((drag.current.x0-e.clientX)/(rect.width/vis));const ns=Math.max(0,drag.current.s0+sh);const ne=Math.min(data.length,drag.current.e0+sh);if(ne-ns===vis){setVS(ns);setVE(ne);}};
   const onMU=(e)=>{drag.current.on=false;if(e.currentTarget)e.currentTarget.style.cursor="default";};
-  const resetZoom=()=>{setVS(0);setVE(data.length);};
+  const chunkN=DEF_CHUNK[tf];
+  const hasChunk=!!chunkN&&data.length>chunkN*1.25;
+  const showLatest=()=>{if(hasChunk){setVS(data.length-chunkN);setVE(data.length);}else{setVS(0);setVE(data.length);}};
+  const fitAll=()=>{setVS(0);setVE(data.length);};
+  const resetZoom=showLatest;
   const zoomBy=(f)=>{const vis=vEnd-vStart;if(f>1&&vis>=data.length){tryOut();return;}const nv=Math.max(6,Math.min(data.length,Math.round(vis*f)));let ns=Math.round((vStart+vEnd)/2-nv/2);ns=Math.max(0,Math.min(data.length-nv,ns));setVS(ns);setVE(ns+nv);};
   const panBy=(f)=>{const vis=vEnd-vStart;const sh=Math.round(vis*f);const ns=Math.max(0,Math.min(data.length-vis,vStart+sh));setVS(ns);setVE(ns+vis);};
 
@@ -1329,21 +1401,18 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
   // ── Chart geometry (after all hooks) ────────────────────────────────────
   if(!visData.length)return null;
   const prices=visData.flatMap(d=>[d.high,d.low]);
+  if(prevClose>0)prices.push(prevClose);
   const minP=Math.min(...prices)*0.997,maxP=Math.max(...prices)*1.003,rng=maxP-minP||1;
   // Update chart range ref for click handler
   // Pre-compute visible extended-hours bands for shading (avoids IIFE in SVG)
   const visExtBands=(()=>{
-    const bands=[];let s=null;
+    const bands=[];let st=null,kd=null;
+    const kindOf=(d)=>{if(!d.isExtended)return"reg";if(!d.ts)return"post";const e=d.ts-etOffSec(d.ts);return Math.floor((e%86400)/60)<570?"pre":"post";};
     visData.forEach((d,i)=>{
-      if(d.isExtended&&s===null)s=i;
-      else if(!d.isExtended&&s!==null){
-        // Pre-market = before 9:30 ET; after-market = after 16:00 ET
-        const t=visData[s]?._ts;
-        const etH=t?Math.floor(((t-4*3600)%86400)/3600):12;
-        bands.push({s,e:i-1,pre:etH<9});s=null;
-      }
+      const k=kindOf(d);
+      if(k!==kd){if(kd&&kd!=="reg")bands.push({s:st,e:i-1,kind:kd});st=i;kd=k;}
     });
-    if(s!==null)bands.push({s,e:visData.length-1,pre:false});
+    if(kd&&kd!=="reg")bands.push({s:st,e:visData.length-1,kind:kd});
     return bands;
   })();
   chartRange.current={minP,rng};
@@ -1368,14 +1437,17 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
       onPointerDown={onPtrDown} onPointerMove={onPtrMove}
       onPointerUp={onPtrUp} onPointerLeave={onPtrLeave} onPointerCancel={onPtrUp}
       onDoubleClick={resetZoom} onClick={onChartClick}>
-      {isZoomed&&<div onClick={resetZoom} style={{position:"absolute",top:6,right:50,zIndex:10,background:T.surface,border:`1px solid ${T.border}`,borderRadius:5,padding:"2px 8px",fontSize:9,color:"#00D4AA",cursor:"pointer",fontWeight:700,fontFamily:"monospace"}}>↺ {visData.length}/{data.length}</div>}
+      {data.length>=30&&<div onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()} style={{position:"absolute",top:6,right:Pad.r+8,zIndex:10,display:"flex",gap:4}}>
+        {hasChunk&&(()=>{const on=vEnd>=data.length&&Math.abs((vEnd-vStart)-chunkN)<=2;return(<button onClick={showLatest} title={`Jump to the latest ${chunkN} candles`} style={{padding:"3px 9px",borderRadius:99,border:`1px solid ${on?T.accent:T.border}`,background:on?T.accentBg:`${T.surface}F2`,color:on?T.accent:T.textSub,fontSize:10,fontWeight:700,cursor:"pointer",fontFamily:T.sans,backdropFilter:"blur(4px)"}}>Latest</button>);})()}
+        {(()=>{const on=vStart===0&&vEnd>=data.length;return(<button onClick={fitAll} title="Show the whole timeframe" style={{padding:"3px 9px",borderRadius:99,border:`1px solid ${on?T.accent:T.border}`,background:on?T.accentBg:`${T.surface}F2`,color:on?T.accent:T.textSub,fontSize:10,fontWeight:700,cursor:"pointer",fontFamily:T.sans,backdropFilter:"blur(4px)"}}>Fit all</button>);})()}
+      </div>}
       {big&&<div onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()} style={{position:"absolute",top:6,left:Pad.l+4,zIndex:10,display:"flex",gap:4}}>
         {[["−",()=>zoomBy(1.4),"Zoom out"],["+",()=>zoomBy(0.7),"Zoom in"],["‹",()=>panBy(-0.3),"Pan left"],["›",()=>panBy(0.3),"Pan right"],["↺",resetZoom,"Reset"]].map(([l,fn,t])=>(
           <button key={t} onClick={fn} title={t} aria-label={t} style={{minWidth:36,height:36,borderRadius:8,border:`1px solid ${T.border}`,background:`${T.surface}F2`,color:T.text,fontSize:16,fontWeight:700,cursor:"pointer",backdropFilter:"blur(4px)"}}>{l}</button>
         ))}
       </div>}
       {/* Drawing toolbar — always visible, prominent placement */}
-      <div style={{position:"absolute",bottom:big?6:28,left:big?8:Pad.l+4,zIndex:10,display:"flex",flexWrap:"wrap",gap:4,pointerEvents:"all",maxWidth:big?Math.max(160,VW-16):Math.max(160,VW-Pad.l-Pad.r-8)}}>
+      <div style={{position:"absolute",bottom:(data.length>=30?NAV_H:0)+(big?6:28),left:big?8:Pad.l+4,zIndex:10,display:"flex",flexWrap:"wrap",gap:4,pointerEvents:"all",maxWidth:big?Math.max(160,VW-16):Math.max(160,VW-Pad.l-Pad.r-8)}}>
         {(()=>{
           const mob=typeof window!=="undefined"&&window.innerWidth<640;
           const bsz={padding:mob?"6px 10px":"4px 10px",fontSize:mob?12:11,minHeight:mob?34:undefined};
@@ -1427,15 +1499,45 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
         );
       })()}
       <svg viewBox={`0 0 ${VW} ${VH}`} width="100%" height={VH} style={{display:"block"}}>
-        {yTicks.map((p,i)=>(<g key={i}><line x1={Pad.l} x2={Pad.l+W} y1={sy(p)} y2={sy(p)} stroke={T.chartGrid} strokeDasharray="2,5" strokeWidth={0.8}/><text x={Pad.l-4} y={sy(p)} textAnchor="end" fill={T.textSub} fontSize={F(9)} dominantBaseline="middle">{fY(p)}</text></g>))}
+        {yTicks.map((p,i)=>(<g key={i}><line x1={Pad.l} x2={Pad.l+W} y1={sy(p)} y2={sy(p)} stroke={T.chartGrid} strokeDasharray="2,5" strokeWidth={0.8}/><text x={Pad.l+W+6} y={sy(p)} textAnchor="start" fill={T.textSub} fontSize={F(9)} dominantBaseline="middle">{fY(p)}</text></g>))}
         {/* Pre/after-hours shading — pre-computed, no IIFE */}
-        {visExtBands.map((b,i)=>(
-          <rect key={i}
-            x={Pad.l+b.s*(W/visData.length)} y={Pad.t}
-            width={(b.e-b.s+1)*(W/visData.length)} height={H}
-            fill={b.pre?"#6366F1":"#94A3B8"} opacity={0.07}/>
-        ))}
-        {showSupport&&srLevels.map((z,i)=>(<g key={i}><line x1={Pad.l} x2={Pad.l+W} y1={sy(z.price)} y2={sy(z.price)} stroke={z.type==="support"?T.up:T.down} strokeDasharray="5,3" strokeWidth={1} opacity={0.4}/><text x={Pad.l+W+3} y={sy(z.price)} fill={z.type==="support"?T.up:T.down} fontSize={F(8)} dominantBaseline="middle">{z.type==="support"?"S":"R"}</text></g>))}
+        {visExtBands.map((b,i)=>{
+          const bw=W/visData.length,x0=Pad.l+b.s*bw,w=(b.e-b.s+1)*bw,pre=b.kind==="pre",col=pre?"#818CF8":"#F59E0B";
+          const divX=pre?(b.e+1<visData.length?Pad.l+(b.e+1)*bw:null):(b.s>0?x0:null);
+          return(<g key={i}>
+            <rect x={x0} y={Pad.t} width={w} height={H} fill={col} opacity={0.13}/>
+            {w>64&&<text x={x0+w/2} y={Pad.t+F(10)} textAnchor="middle" fill={col} fontSize={F(8)} fontWeight={700} letterSpacing="0.08em" opacity={0.95}>{pre?"PRE-MARKET":"AFTER HOURS"}</text>}
+            {divX!=null&&<g>
+              <line x1={divX} x2={divX} y1={Pad.t} y2={Pad.t+H} stroke={T.textSub} strokeWidth={1} strokeDasharray="4,3" opacity={0.7}/>
+              <text x={divX+(pre?4:-4)} y={Pad.t+F(10)} textAnchor={pre?"start":"end"} fill={T.textSub} fontSize={F(8)} fontWeight={700} letterSpacing="0.06em">{pre?"OPEN 9:30":"CLOSE 4:00"}</text>
+            </g>}
+          </g>);
+        })}
+        {(()=>{
+          const tags=[];const lastB=data[data.length-1];
+          let hiB=visData[0],loB=visData[0];visData.forEach(d=>{if(d.high>hiB.high)hiB=d;if(d.low<loB.low)loB=d;});
+          const inV=y=>y>=Pad.t+6&&y<=Pad.t+H-6;
+          const tag=(y,txt,fill,key)=>(<g key={key}><rect x={Pad.l+W+1} y={y-F(8)} width={Pad.r-3} height={F(16)} rx={3} fill={fill}/><text x={Pad.l+W+1+(Pad.r-3)/2} y={y+1} textAnchor="middle" fill="#fff" fontSize={F(8.5)} fontWeight={700} dominantBaseline="middle">{txt}</text></g>);
+          const yH=sy(hiB.high),yL=sy(loB.low);
+          const lastUp=prevClose>0?lastB.close>=prevClose:lastB.close>=lastB.open;
+          const yLast=sy(lastB.close);
+          if(vEnd>=data.length&&inV(yLast)){
+            tags.push(<line key="ll" x1={Pad.l} x2={Pad.l+W} y1={yLast} y2={yLast} stroke={lastUp?T.up:T.down} strokeWidth={1} strokeDasharray="1,3" opacity={0.75}/>);
+          }
+          tags.push(<line key="hl" x1={Pad.l} x2={Pad.l+W} y1={yH} y2={yH} stroke="#3B82F6" strokeWidth={0.8} strokeDasharray="1,4" opacity={0.45}/>);
+          tags.push(<line key="lw" x1={Pad.l} x2={Pad.l+W} y1={yL} y2={yL} stroke="#3B82F6" strokeWidth={0.8} strokeDasharray="1,4" opacity={0.45}/>);
+          const showLast=vEnd>=data.length&&inV(yLast);
+          if(!showLast||Math.abs(yH-yLast)>F(18))tags.push(tag(yH,"H "+fY(hiB.high),"#3B82F6","th"));
+          if(!showLast||Math.abs(yL-yLast)>F(18))tags.push(tag(yL,"L "+fY(loB.low),"#3B82F6","tl"));
+          if(showLast)tags.push(tag(yLast,fY(lastB.close),lastUp?T.up:T.down,"tlast"));
+          return <g style={{pointerEvents:"none"}}>{tags}</g>;
+        })()}
+        {prevClose>0&&(()=>{const y=sy(prevClose);if(y<Pad.t||y>Pad.t+H)return null;const last=visData[visData.length-1].close;const col=last>=prevClose?T.up:T.down;const ty=(y-Pad.t<F(30))?y+F(10):y-4;const lx=(y-Pad.t<F(30))?Pad.l+6:Pad.l+6;return(<g>
+          <line x1={Pad.l} x2={Pad.l+W} y1={y} y2={y} stroke={T.textSub} strokeWidth={1.1} strokeDasharray="6,4" opacity={0.85}/>
+          <text x={lx} y={ty} fill={T.textSub} fontSize={F(8)} fontWeight={700} letterSpacing="0.05em" stroke={T.surface} strokeWidth={3} paintOrder="stroke">PREV CLOSE {fY(prevClose)}</text>
+          <text x={Pad.l+W-6} y={ty+(y-Pad.t<F(30)?F(22):0)} textAnchor="end" fill={col} fontSize={F(8)} fontWeight={700} stroke={T.surface} strokeWidth={3} paintOrder="stroke">{last>=prevClose?"▲":"▼"} {Math.abs((last/prevClose-1)*100).toFixed(2)}% vs prev close</text>
+        </g>);})()}
+        {showSupport&&srLevels.map((z,i)=>(<g key={i}><line x1={Pad.l} x2={Pad.l+W} y1={sy(z.price)} y2={sy(z.price)} stroke={z.type==="support"?T.up:T.down} strokeDasharray="5,3" strokeWidth={1} opacity={0.4}/><text x={Pad.l+W-4} y={sy(z.price)-5} textAnchor="end" fill={z.type==="support"?T.up:T.down} fontSize={F(8)} fontWeight={700} stroke={T.surface} strokeWidth={3} paintOrder="stroke" dominantBaseline="middle">{z.type==="support"?"S":"R"}</text></g>))}
         {/* Session boundary lines + candles */}
         {visData.map((d,i)=>{
           const color=d.isGreen?T.up:T.down;
@@ -1444,10 +1546,7 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
           const prevExt=i>0?visData[i-1].isExtended:d.isExtended;
           return(<g key={i}>
             {/* Vertical session-boundary marker */}
-            {i>0&&prevExt!==ext&&(
-              <line x1={sx(i)-cw} x2={sx(i)-cw} y1={Pad.t} y2={Pad.t+H}
-                stroke={T.border} strokeWidth={0.8} strokeDasharray="2,3" opacity={0.7}/>
-            )}
+
             {/* Candle wick — dimmed + grey tint in extended hours */}
             <line x1={sx(i)} x2={sx(i)} y1={sy(d.high)} y2={sy(d.low)}
               stroke={ext?"#6B7099":color} strokeWidth={0.8} opacity={ext?0.4:0.65}/>
@@ -1460,6 +1559,15 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
         {showEMA&&[...eLine("ema9",T.ema9,"4,3"),...eLine("ema20",T.ema20,""),...eLine("ema50",T.ema50,"")]}
         {showBB&&(()=>{const pts=(k)=>visData.map((d,i)=>d[k]!=null?`${sx(i).toFixed(1)},${sy(d[k]).toFixed(1)}`:null).filter(Boolean);const up=pts("bbUpper"),lo=pts("bbLower");if(!up.length)return null;return(<g><path d={`M${up.join(" L")} L${lo.slice().reverse().join(" L")} Z`} fill="#A78BFA" fillOpacity={0.07}/>{[["bbUpper","#A78BFA","3,2"],["bbMiddle","#A78BFA50",""],["bbLower","#A78BFA","3,2"]].map(([k,c,dash])=>(<polyline key={k} points={visData.map((d,i)=>d[k]!=null?`${sx(i).toFixed(1)},${sy(d[k]).toFixed(1)}`:null).filter(Boolean).join(" ")} fill="none" stroke={c} strokeWidth={1} strokeDasharray={dash} opacity={0.9}/>))}</g>);})()}
         {showVWAP&&eLine("vwap","#60A5FA","",1.5)}
+        {showTrends&&trends.length>0&&<g>
+          <clipPath id={clipId}><rect x={Pad.l} y={Pad.t} width={W} height={H}/></clipPath>
+          <g clipPath={`url(#${clipId})`}>{trends.map((t,ti)=>(
+            <polyline key={ti} points={t.pts.map(q=>`${sx(q.i-vStart).toFixed(1)},${sy(q.p).toFixed(1)}`).join(" ")} fill="none" stroke={t.color} strokeWidth={t.w} strokeDasharray={t.dash} opacity={0.9} strokeLinecap="round"/>
+          ))}</g>
+          {trends.map((t,ti)=>(
+            <text key={"l"+ti} x={Pad.l+W-6} y={Pad.t+F(22)+ti*F(11)} textAnchor="end" fill={t.color} fontSize={F(8)} fontWeight={700} stroke={T.surface} strokeWidth={3} paintOrder="stroke">{t.name}{t.pc!=null?` ${t.up?"↗":"↘"} ${t.pc>=0?"+":""}${t.pc.toFixed(1)}%`:""}</text>
+          ))}
+        </g>}
         {showSignals&&signals&&signals.map((sig,idx)=>{const vi=sig.i-vStart;if(vi<0||vi>=visData.length)return null;const bar=visData[vi];const cx=sx(vi);const isBuy=sig.dir==="buy";const stack=signals.filter(s=>s.i===sig.i&&s.dir===sig.dir).indexOf(sig);const sz=5,gap=10;const ty=isBuy?sy(bar.low)+gap+(stack*gap):sy(bar.high)-gap-(stack*gap);const tri=isBuy?`M${cx},${ty-sz} L${cx+sz},${ty+sz} L${cx-sz},${ty+sz} Z`:`M${cx},${ty+sz} L${cx+sz},${ty-sz} L${cx-sz},${ty-sz} Z`;const fill=isBuy?T.up:T.down;return(<g key={`sig-${idx}`}><path d={tri} fill={fill} opacity={0.9}><title>{sig.label}</title></path><line x1={cx} x2={cx} y1={isBuy?ty-sz-1:ty+sz+1} y2={isBuy?sy(bar.low)+2:sy(bar.high)-2} stroke={fill} strokeWidth={0.6} opacity={0.35} strokeDasharray="2,2"/></g>);})}
         {showVolProfile&&(()=>{const profile=buildVolumeProfile(visData,28);const maxV=Math.max(...profile.map(b=>b.vol),1);const POC=profile.reduce((a,b)=>b.vol>a.vol?b:a,profile[0]);const vpW=48,vpX=Pad.l+W-vpW;return profile.map((b,i)=>{const y1=sy(b.priceMax),y2=sy(b.priceMin),bh=Math.max(1,y2-y1),bw=(b.vol/maxV)*vpW,isPOC=b.vol===POC.vol;const color=isPOC?"#F59E0B":b.volUp>=b.volDn?T.up:T.down;return(<rect key={i} x={vpX+(vpW-bw)} y={y1} width={bw} height={bh} fill={color} opacity={isPOC?0.85:0.3}/>);}).concat(<line key="poc" x1={Pad.l} x2={Pad.l+W} y1={sy(POC.priceMid)} y2={sy(POC.priceMid)} stroke="#F59E0B" strokeWidth={0.8} strokeDasharray="4,3" opacity={0.6}/>,<text key="poc-l" x={Pad.l+2} y={sy(POC.priceMid)-3} fill="#F59E0B" fontSize={F(7)}>POC</text>);})()}
         {visData.map((d,i)=>i%step===0&&<text key={i} x={sx(i)} y={Pad.t+H+F(13)} textAnchor="middle" fill={T.textSub} fontSize={F(7)}>{d.date}</text>)}
@@ -1477,7 +1585,7 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
               {/* Hit zone — wider invisible line for easier clicking */}
               <line x1={Pad.l} x2={Pad.l+W} y1={y} y2={y} stroke="transparent" strokeWidth={12}/>
               <line x1={Pad.l} x2={Pad.l+W} y1={y} y2={y} stroke={d.color} strokeWidth={isSel?2:1.2} strokeDasharray="6,3" opacity={isSel?1:0.85}/>
-              <text x={Pad.l+W+3} y={y+1} fontSize={F(7.5)} fill={d.color} dominantBaseline="middle">{fY(d.price)}</text>
+              <text x={Pad.l+W-4} y={y-6} textAnchor="end" fontSize={F(8)} fontWeight={700} fill={d.color} stroke={T.surface} strokeWidth={3} paintOrder="stroke" dominantBaseline="middle">{fY(d.price)}</text>
               {isSel&&<circle cx={Pad.l} cy={y} r={4} fill={d.color} opacity={0.8}/>}
               {isSel&&<circle cx={Pad.l+W} cy={y} r={4} fill={d.color} opacity={0.8}/>}
             </g>);
@@ -1520,13 +1628,13 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
             <line x1={cx} x2={cx} y1={Pad.t} y2={Pad.t+H}
               stroke={T.textSub} strokeWidth={0.8} strokeDasharray="4,3" opacity={0.5}/>
             {/* Horizontal guide to Y-axis */}
-            <line x1={Pad.l} x2={cx} y1={cy} y2={cy}
+            <line x1={cx} x2={Pad.l+W} y1={cy} y2={cy}
               stroke={col} strokeWidth={0.5} strokeDasharray="2,3" opacity={0.35}/>
             {/* Price dot on close */}
             <circle cx={cx} cy={cy} r={4.5} fill={col} stroke={T.bg} strokeWidth={1.5}/>
             {/* Price label on left Y-axis */}
-            <rect x={1} y={cy-9} width={Pad.l-3} height={18} rx={3} fill={col}/>
-            <text x={(Pad.l-3)/2+1} y={cy+1} textAnchor="middle" fill="#fff"
+            <rect x={Pad.l+W+1} y={cy-9} width={Pad.r-3} height={18} rx={3} fill={col}/>
+            <text x={Pad.l+W+1+(Pad.r-3)/2} y={cy+1} textAnchor="middle" fill="#fff"
               fontSize={F(8)} fontWeight={700} dominantBaseline="middle">{fY(bar.close)}</text>
             {/* OHLCV tooltip */}
             {!hideTip&&<g transform={`translate(${tipX},${tipY}) scale(${sc})`}>
@@ -1560,7 +1668,48 @@ function CandleChart({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,
           </g>);
         })()}
       </svg>
+      {data.length>=30&&<NavStrip data={data} vs={vStart} ve={vEnd} onRange={(a,b)=>{setVS(a);setVE(b);}} T={T} x0={Pad.l} w={W} vw={VW}/>}
     </div>
+  );
+}
+
+/* Scrub bar under the chart: a miniature of the whole timeframe with a draggable / resizable window */
+const NAV_H=34;
+function NavStrip({data,vs,ve,onRange,T,x0,w,vw}){
+  const n=data.length,h=NAV_H-6;
+  const pts=useMemo(()=>{const st=Math.max(1,Math.ceil(n/180)),a=[];for(let i=0;i<n;i+=st)a.push(data[i].close);a.push(data[n-1].close);return a;},[data]);
+  const mn=Math.min(...pts),mx=Math.max(...pts),rg=mx-mn||1;
+  const path=pts.map((q,k)=>`${k?"L":"M"}${(x0+k/(pts.length-1)*w).toFixed(1)},${(h-4-((q-mn)/rg)*(h-8)+3).toFixed(1)}`).join(" ");
+  const X=i=>x0+(i/n)*w;
+  const drag=useRef(null);
+  const idxAt=(e)=>{const r=e.currentTarget.getBoundingClientRect();return((e.clientX-r.left)*(vw/r.width)-x0)/w*n;};
+  const down=e=>{
+    e.stopPropagation();const i=idxAt(e),px=(i/n)*w,sPx=(vs/n)*w,ePx=(ve/n)*w,wd=ve-vs;
+    let mode,off=0;
+    if(Math.abs(px-sPx)<9)mode="l";else if(Math.abs(px-ePx)<9)mode="r";
+    else if(i>=vs&&i<=ve){mode="m";off=i-vs;}
+    else{mode="m";off=wd/2;const s0=Math.max(0,Math.min(n-wd,Math.round(i-off)));onRange(s0,s0+wd);}
+    drag.current={mode,off,wd};
+    try{e.currentTarget.setPointerCapture(e.pointerId);}catch{}
+  };
+  const move=e=>{
+    const d=drag.current;if(!d)return;e.stopPropagation();const i=idxAt(e);
+    if(d.mode==="m"){const s0=Math.max(0,Math.min(n-d.wd,Math.round(i-d.off)));onRange(s0,s0+d.wd);}
+    else if(d.mode==="l"){onRange(Math.max(0,Math.min(Math.round(i),ve-6)),ve);}
+    else{onRange(vs,Math.min(n,Math.max(Math.round(i),vs+6)));}
+  };
+  const up=e=>{drag.current=null;try{e.currentTarget.releasePointerCapture(e.pointerId);}catch{}};
+  return(
+    <svg viewBox={`0 0 ${vw} ${NAV_H}`} width="100%" height={NAV_H} style={{display:"block",touchAction:"none",cursor:"ew-resize"}} aria-label="Scrub the chart timeline"
+      onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onDoubleClick={e=>e.stopPropagation()}>
+      <rect x={x0} y={3} width={w} height={h} rx={5} fill={T.surfaceB} stroke={T.border} strokeWidth={0.8}/>
+      <path d={path} fill="none" stroke={T.textSub} strokeWidth={1.2} opacity={0.75}/>
+      <rect x={x0} y={3} width={Math.max(0,X(vs)-x0)} height={h} fill={T.bg} opacity={0.55}/>
+      <rect x={X(ve)} y={3} width={Math.max(0,x0+w-X(ve))} height={h} fill={T.bg} opacity={0.55}/>
+      <rect x={X(vs)} y={3} width={Math.max(6,X(ve)-X(vs))} height={h} rx={4} fill={T.accent} opacity={0.14} stroke={T.accent} strokeWidth={1.2}/>
+      <rect x={X(vs)-2} y={7} width={4} height={h-8} rx={2} fill={T.accent}/>
+      <rect x={Math.max(X(vs)+4,X(ve)-2)} y={7} width={4} height={h-8} rx={2} fill={T.accent}/>
+    </svg>
   );
 }
 
@@ -1633,7 +1782,7 @@ function ReadoutBar({bar,last,T,compact}){
 const SigBuyDot=({cx,cy,payload})=>{if(!payload?._buy)return null;return(<g><polygon points={`${cx},${cy-9} ${cx+6},${cy} ${cx-6},${cy}`} fill="#00D084" opacity={0.92}><title>Buy: {payload._buyLbl}</title></polygon><line x1={cx} y1={cy} x2={cx} y2={cy+12} stroke="#00D084" strokeWidth={0.7} strokeDasharray="2,2" opacity={0.4}/></g>);};
 const SigSellDot=({cx,cy,payload})=>{if(!payload?._sell)return null;return(<g><polygon points={`${cx},${cy+9} ${cx+6},${cy} ${cx-6},${cy}`} fill="#FF4560" opacity={0.92}><title>Sell: {payload._sellLbl}</title></polygon><line x1={cx} y1={cy} x2={cx} y2={cy-12} stroke="#FF4560" strokeWidth={0.7} strokeDasharray="2,2" opacity={0.4}/></g>);};
 
-function LineChartView({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,showSignals,T,height=200,accent}){
+function LineChartView({data,showEMA,showSupport,srLevels,showVWAP,showBB,signals,showSignals,T,height=200,accent,prevClose=0}){
   const [brushS,setBrushS]=useState(0);
   const [brushE,setBrushE]=useState(()=>Math.max(0,data.length-1));
   const divRef=useRef(null);
@@ -1660,7 +1809,8 @@ function LineChartView({data,showEMA,showSupport,srLevels,showVWAP,showBB,signal
           <defs><linearGradient id={`grad-${col.replace("#","")}`} x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor={col} stopOpacity={0.15}/><stop offset="95%" stopColor={col} stopOpacity={0}/></linearGradient></defs>
           <CartesianGrid stroke={T.chartGrid} strokeDasharray="2 5" vertical={false}/>
           <XAxis dataKey="date" tick={{fill:T.textSub,fontSize:8}} interval="preserveStartEnd"/>
-          <YAxis domain={[(dMin)=>(dMin*0.998),(dMax)=>(dMax*1.002)]} tick={{fill:T.textSub,fontSize:8}} width={44} tickFormatter={fY}/>
+          <YAxis domain={[(dMin)=>Math.min(dMin,prevClose>0?prevClose:dMin)*0.998,(dMax)=>Math.max(dMax,prevClose>0?prevClose:dMax)*1.002]} tick={{fill:T.textSub,fontSize:8}} width={44} tickFormatter={fY}/>
+          {prevClose>0&&<ReferenceLine y={prevClose} stroke={T.textSub} strokeDasharray="6 4" strokeWidth={1.1} label={{value:"Prev close "+fY(prevClose),position:"insideTopLeft",fill:T.textSub,fontSize:8}}/>}
           <Tooltip {...tt}/>
           <Area type="monotone" dataKey="close" stroke={col} fill={`url(#grad-${col.replace("#","")})`} strokeWidth={2} dot={false} name="Price"/>
           {showEMA&&<><Line type="monotone" dataKey="ema9" stroke={T.ema9} dot={false} strokeWidth={1} strokeDasharray="4 2" name="EMA 9" connectNulls={false}/><Line type="monotone" dataKey="ema20" stroke={T.ema20} dot={false} strokeWidth={1} name="EMA 20" connectNulls={false}/><Line type="monotone" dataKey="ema50" stroke={T.ema50} dot={false} strokeWidth={1.5} name="EMA 50" connectNulls={false}/></>}
@@ -1685,10 +1835,10 @@ function MACDPanel({data,T,h=70,fs=0}){
   const tt={contentStyle:{background:T.surface,border:`1px solid ${T.border}`,borderRadius:6,fontSize:10},itemStyle:{color:T.text}};
   return(
     <ResponsiveContainer width="100%" height={h}>
-      <ComposedChart data={d} margin={{top:2,right:8,left:0,bottom:0}}>
+      <ComposedChart data={d} margin={{top:2,right:0,left:8,bottom:0}}>
         <CartesianGrid stroke={T.chartGrid} strokeDasharray="2 5" vertical={false}/>
         <XAxis dataKey="date" tick={false}/>
-        <YAxis tick={{fill:T.textSub,fontSize:fs||7}} width={fs?52:40} tickFormatter={v=>v.toFixed(2)}/>
+        <YAxis orientation="right" tick={{fill:T.textSub,fontSize:fs||7}} width={fs?80:66} tickFormatter={v=>v.toFixed(2)}/>
         <Tooltip {...tt}/>
         <Bar dataKey="histogram" isAnimationActive={false}>{d.map((e,i)=><Cell key={i} fill={e.histogram>=0?`${T.up}55`:`${T.down}55`}/>)}</Bar>
         <Line type="monotone" dataKey="macd"   stroke={T.accent} dot={false} strokeWidth={1} name="MACD"/>
@@ -1702,10 +1852,10 @@ function RSIPanel({data,T,h=80,fs=0}){
   const last=d.length?d[d.length-1].rsi:null;
   const rc=last>=70?T.down:last<=30?T.up:T.ema9;
   const tt={contentStyle:{background:T.surface,border:`1px solid ${T.border}`,borderRadius:5,fontSize:10},itemStyle:{color:T.text}};
-  return(<ResponsiveContainer width="100%" height={h}><ComposedChart data={d} margin={{top:2,right:8,left:0,bottom:0}}>
+  return(<ResponsiveContainer width="100%" height={h}><ComposedChart data={d} margin={{top:2,right:0,left:8,bottom:0}}>
     <CartesianGrid stroke={T.chartGrid} strokeDasharray="3 4" vertical={false}/>
     <XAxis dataKey="date" tick={false}/>
-    <YAxis domain={[0,100]} tick={{fill:T.textSub,fontSize:fs||7}} width={fs?36:28} ticks={[30,50,70]}/>
+    <YAxis orientation="right" domain={[0,100]} tick={{fill:T.textSub,fontSize:fs||7}} width={fs?80:66} ticks={[30,50,70]}/>
     <Tooltip {...tt} formatter={v=>[v?.toFixed(1),"RSI(14)"]}/>
     <ReferenceLine y={70} stroke={T.down} strokeDasharray="3 3" strokeWidth={1} opacity={0.5}/>
     <ReferenceLine y={30} stroke={T.up}   strokeDasharray="3 3" strokeWidth={1} opacity={0.5}/>
@@ -1718,9 +1868,9 @@ function VolumePanel({data,T,h=50,fs=0}){
   const tt={contentStyle:{background:T.surface,border:`1px solid ${T.border}`,borderRadius:6,fontSize:10},formatter:v=>fmtVol(v)};
   return(
     <ResponsiveContainer width="100%" height={h}>
-      <BarChart data={data} margin={{top:2,right:8,left:0,bottom:0}}>
+      <BarChart data={data} margin={{top:2,right:0,left:8,bottom:0}}>
         <XAxis dataKey="date" tick={false}/>
-        <YAxis tick={{fill:T.textSub,fontSize:fs||7}} width={fs?52:40} tickFormatter={v=>v>=1e6?`${(v/1e6).toFixed(1)}M`:v>=1e3?`${(v/1e3).toFixed(0)}K`:String(v)}/>
+        <YAxis orientation="right" tick={{fill:T.textSub,fontSize:fs||7}} width={fs?80:66} tickFormatter={v=>v>=1e6?`${(v/1e6).toFixed(1)}M`:v>=1e3?`${(v/1e3).toFixed(0)}K`:String(v)}/>
         <Tooltip {...tt}/>
         <Bar dataKey="volume" isAnimationActive={false}>{data.map((e,i)=><Cell key={i} fill={e.isGreen?`${T.up}40`:`${T.down}40`}/>)}</Bar>
       </BarChart>
@@ -2791,7 +2941,8 @@ function ChartControls({tf,setTf,chartMode,setChartMode,ind,toggleInd,T,onFull,c
     "VWAP":   {color:"#60A5FA",title:"VWAP — Volume Weighted Avg Price",body:"The day's fair value by volume. Institutions use this as a bias filter. Price above VWAP = bullish. Below = bearish."},
     "BB":     {color:"#A78BFA",title:"Bollinger Bands",body:"Volatility envelope. When bands narrow (squeeze) a big move is coming. Candles touching the outer band often reverse or continue in a strong trend."},
     "RSI":    {color:T.ema9, title:"RSI — Relative Strength (0–100)",body:"Momentum gauge. Above 70 = overbought, may pull back. Below 30 = oversold, may bounce. Watch 50 as the bull/bear divider."},
-    "Signals":{color:"#F43F5E",title:"Trade Signals",body:"Auto-detected crossovers from multiple indicators. Triangle up = bullish crossover. Triangle down = bearish. Use as one input — check volume and context."},
+    "Signals":{color:"#F43F5E",title:"Trade Signals",body:"Auto-detected crossovers (EMA, MACD, RSI, VWAP, Bollinger) plus heavy buying/selling volume spikes. Triangle up = bullish. Triangle down = bearish. Use as one input — check volume and context."},
+    "Trends": {color:"#38BDF8",title:"Auto Trend Lines",body:"Drawn for you from the candles on screen. Long-term (blue, dashed) fits the whole view; short-term (pink, dotted) fits the latest 20%. Green/red lines connect the last two swing lows (support) and highs (resistance). They adapt to the timeframe you pick."},
     "VP":     {color:"#F59E0B",title:"Volume Profile",body:"Shows where most trading happened at each price. The amber POC line = highest-volume price — markets are drawn back to it like a magnet."},
   };
   const chip=(active,color,label,onClick,disabled=false)=>(
@@ -2833,7 +2984,7 @@ function ChartControls({tf,setTf,chartMode,setChartMode,ind,toggleInd,T,onFull,c
         </button>
       ))}
       <div style={{width:1,height:14,background:T.border}}/>
-      {[["vwap",ind.vwap,"#60A5FA","VWAP"],["bb",ind.bb,"#A78BFA","BB"],["rsi",ind.rsi,T.ema9,"RSI"],["signals",ind.signals,"#F43F5E","Signals"],["volProfile",ind.volProfile,"#F59E0B","VP"]].map(([k,active,color,label])=>{
+      {[["vwap",ind.vwap,"#60A5FA","VWAP"],["bb",ind.bb,"#A78BFA","BB"],["rsi",ind.rsi,T.ema9,"RSI"],["signals",ind.signals,"#F43F5E","Signals"],["trends",ind.trends,"#38BDF8","Trends"],["volProfile",ind.volProfile,"#F59E0B","VP"]].map(([k,active,color,label])=>{
         const dis=k==="volProfile"&&chartMode!=="candle";
         return(
           <button key={k} onClick={dis?undefined:()=>toggleInd(k)}
@@ -3107,12 +3258,12 @@ function MarketHero({T,symbols,news,refreshing}){
 /* ════════════════════════════════════════════════════
    STOCK CARDS
 ════════════════════════════════════════════════════ */
-function GridCard({stock,selected,onClick,removable,onRemove,names,T,refreshing,onSetAlert,health,earn}){
+function GridCard({stock,selected,onClick,removable,onRemove,names,T,refreshing,onSetAlert,health,earn,value}){
   const {s,p,pc,loading:ld,failed}=stock;
   const ch=pct(p||0,pc||1);
   const hasAlert=onSetAlert?getAlerts().some(a=>a.symbol===s&&!a.triggered):false;
   return(
-    <div onClick={onClick} style={{position:"relative",background:selected?T.accentBg:T.surface,border:`1px solid ${selected?T.accent:T.border}`,borderRadius:12,padding:"12px 12px 10px",cursor:"pointer",boxShadow:selected?T.accentGlow:T.shadow,transition:"all 0.15s"}}>
+    <div onClick={onClick} style={{position:"relative",background:selected?T.accentBg:T.surface,border:`1px solid ${selected?T.accent:(value&&value.verdict==="great"?`${T.up}77`:T.border)}`,borderRadius:12,padding:"12px 12px 10px",cursor:"pointer",boxShadow:selected?T.accentGlow:T.shadow,transition:"all 0.15s"}}>
       {/* Header row: ticker + name on left, price + action icons on right */}
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:6}}>
         <div style={{minWidth:0,flex:1}}>
@@ -3133,18 +3284,19 @@ function GridCard({stock,selected,onClick,removable,onRemove,names,T,refreshing,
       </div>
       {!ld&&!failed&&p>0&&(
         <div style={{margin:"4px 0"}}>
-          <Sparkline price={p} changePct={ch} T={T} w={undefined} h={24}/>
+          <Sparkline price={p} changePct={ch} T={T} w={undefined} h={24} sym={s}/>
         </div>
       )}
       <div style={{marginTop:4,display:"flex",alignItems:"center",justifyContent:"space-between",gap:6,flexWrap:"wrap"}}>
         {!ld&&!refreshing&&<DailyChange p={p} pc={pc} T={T}/>}
         {!ld&&!failed&&<HealthBadge h={health} T={T}/>}
       </div>
+      {!ld&&!failed&&value&&value.verdict&&<div style={{marginTop:6,display:"flex",gap:5,flexWrap:"wrap"}}><ValueChips v={value} T={T}/></div>}
       {earn&&<div style={{marginTop:5}}><EarnChip e={earn} T={T}/></div>}
     </div>
   );
 }
-function ListRow({stock,selected,onClick,removable,onRemove,names,T,refreshing,health,earn}){
+function ListRow({stock,selected,onClick,removable,onRemove,names,T,refreshing,health,earn,value}){
   const {s,p,pc,loading:ld}=stock;
   const ch=pct(p||0,pc||1);
   return(
@@ -3154,13 +3306,14 @@ function ListRow({stock,selected,onClick,removable,onRemove,names,T,refreshing,h
         <div style={{fontFamily:T.sans,fontSize:13,fontWeight:700,color:T.text,whiteSpace:"nowrap"}}>{s}</div>
         <div style={{fontSize:10,color:T.textSub,fontFamily:T.sans,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:"100%"}}>{ld?"Fetching…":(names[s]||s)}</div>
       </div>
-      {!ld&&p>0&&<div className="lr-spark" style={{flexShrink:0,width:64,height:24,overflow:"hidden"}}><Sparkline price={p} changePct={ch} T={T} w={64} h={24}/></div>}
+      {!ld&&p>0&&<div className="lr-spark" style={{flexShrink:0,width:64,height:24,overflow:"hidden"}}><Sparkline price={p} changePct={ch} T={T} w={64} h={24} sym={s}/></div>}
       <div style={{textAlign:"right",minWidth:60}}>
         <div style={{fontSize:13,fontWeight:700,color:T.text,fontFamily:T.sans,fontVariantNumeric:"tabular-nums"}}>{p<1?`$${p.toFixed(4)}`:`$${f2(p)}`}</div>
       </div>
       <div style={{display:"flex",alignItems:"center",flexWrap:"wrap",gap:8,flex:"0 1 auto",marginLeft:"auto",justifyContent:"flex-end",minWidth:0}}>
       {earn&&<EarnChip e={earn} T={T}/>}
       {!ld&&<HealthBadge h={health} T={T}/>}
+      {!ld&&value&&<ValueChips v={value} T={T} mini/>}
       {!ld&&!refreshing&&<DailyChange p={p} pc={pc} T={T}/>}
       {removable&&<button onClick={e=>{e.stopPropagation();onRemove();}} aria-label={"Remove "+s} style={{padding:"1px 6px",borderRadius:4,border:"none",background:"transparent",color:T.textSub,fontSize:10,cursor:"pointer"}}><I.X s={10}/></button>}
       </div>
@@ -3529,13 +3682,53 @@ function StockNews({symbol,T}){
   );
 }
 
-function StockDetail({selected,names,T,onClose,onSetAlert,health,healthLoading,autoAnalyze}){
-  const [tf,setTf]=useState("5m");
+function PeersPanel({T,peers,indexRows,current,onSwitch}){
+  const row=(key,label,p,pc,on,click,sub)=>{
+    const ch=p&&pc?(p-pc):0,cp=p&&pc?pct(p,pc):0,col=cp>=0?T.up:T.down;
+    return(<button key={key} onClick={click} disabled={!click} style={{display:"grid",gridTemplateColumns:"1.2fr 1fr 1fr",gap:6,alignItems:"center",width:"100%",textAlign:"left",padding:"7px 12px",border:"none",borderLeft:`3px solid ${on?T.accent:"transparent"}`,background:on?T.accentBg:"transparent",color:T.text,cursor:click?"pointer":"default",fontFamily:T.sans,fontSize:12}}>
+      <span style={{fontWeight:700,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{label}</span>
+      <span style={{textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{p?(p<1?p.toFixed(4):f2(p)):"–"}</span>
+      <span style={{textAlign:"right",color:col,fontWeight:600,fontVariantNumeric:"tabular-nums"}}>{p&&pc?`${cp>=0?"+":""}${cp.toFixed(2)}%`:""}</span>
+    </button>);
+  };
+  const head=(t)=>(<div style={{padding:"8px 12px 4px",fontSize:10,letterSpacing:".08em",textTransform:"uppercase",color:T.textSub,fontWeight:700}}>{t}</div>);
+  return(
+    <div style={{width:268,flexShrink:0,borderLeft:`1px solid ${T.border}`,background:T.surface,overflowY:"auto"}}>
+      <div style={{display:"grid",gridTemplateColumns:"1.2fr 1fr 1fr",gap:6,padding:"8px 12px",fontSize:10,color:T.textSub,borderBottom:`1px solid ${T.border}`,fontWeight:700}}><span>Symbol</span><span style={{textAlign:"right"}}>Last</span><span style={{textAlign:"right"}}>Chg%</span></div>
+      {indexRows&&indexRows.length>0&&<>{head("Indexes")}{indexRows.map(r=>row("i"+r.s,r.name,r.p,r.pc,false,null))}</>}
+      {head("Watchlist")}
+      {peers.map(st=>row(st.s,st.s,st.p,st.pc,st.s===current,()=>onSwitch&&onSwitch(st.s)))}
+    </div>
+  );
+}
+
+function SessionLine({sym,tick,pc,T}){
+  const [,force]=useState(0);
+  useEffect(()=>{const id=setInterval(()=>force(x=>x+1),30000);return()=>clearInterval(id);},[]);
+  const ses=marketSession();
+  const meta={pre:["Pre-market","#818CF8"],reg:["Market open",T.up],post:["After hours","#F59E0B"],closed:["Market closed",T.textSub]}[ses];
+  const d1=peekChart(sym,"1D");const bars=d1&&d1.bars;
+  let ext=null;
+  if(bars&&bars.length>5){
+    const last=bars[bars.length-1];let reg=null;for(let i=bars.length-1;i>=0;i--){if(!bars[i].isExtended){reg=bars[i];break;}}
+    if(last.isExtended&&reg){const e=last.ts-etOffSec(last.ts);const pre=Math.floor((e%86400)/60)<570;
+      ext={price:last.close,pc:(last.close/reg.close-1)*100,label:pre?"Pre-market":"After hours",col:pre?"#818CF8":"#F59E0B"};}
+  }
+  return(<div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginTop:6,fontFamily:T.sans,fontSize:11}}>
+    <span style={{display:"inline-flex",alignItems:"center",gap:5,padding:"2px 8px",borderRadius:99,border:`1px solid ${meta[1]}66`,background:`${meta[1]}1A`,color:meta[1],fontWeight:700,fontSize:10}}>
+      <span style={{width:6,height:6,borderRadius:99,background:meta[1]}}/>{meta[0]}</span>
+    {pc>0&&<span style={{color:T.textSub,fontVariantNumeric:"tabular-nums"}}>Prev close ${pc<1?pc.toFixed(4):f2(pc)}</span>}
+    {ext&&<span style={{color:ext.col,fontWeight:600,fontVariantNumeric:"tabular-nums"}}>{ext.label} ${ext.price<1?ext.price.toFixed(4):f2(ext.price)} <span style={{opacity:.9}}>{ext.pc>=0?"▲":"▼"} {Math.abs(ext.pc).toFixed(2)}%</span></span>}
+  </div>);
+}
+
+function StockDetail({selected,names,T,onClose,onSetAlert,health,healthLoading,autoAnalyze,peers,indexRows,onSwitch,value,st}){
+  const [tf,setTf]=useState("1D");
   const [chartMode,setChartMode]=useState("candle");
-  const [ind,setInd]=useState({ema:false,macd:false,volume:false,support:false,vwap:false,bb:false,rsi:false,signals:false,volProfile:false});
+  const [ind,setInd]=useState({ema:true,macd:true,volume:true,support:true,vwap:true,bb:false,rsi:true,signals:true,trends:true,volProfile:false});
   const [rawChart,setRawChart]=useState([]);
   const [chartLoading,setChartLoading]=useState(false);
-  const [chartTf,setChartTf]=useState("5m");   // timeframe of the bars actually on screen
+  const [chartTf,setChartTf]=useState("1D");   // timeframe of the bars actually on screen
   const [initWin,setInitWin]=useState(null);   // time window to keep when zoom switches resolution
   const [resNote,setResNote]=useState("");
   const [blocked,setBlocked]=useState({});
@@ -3550,7 +3743,7 @@ function StockDetail({selected,names,T,onClose,onSetAlert,health,healthLoading,a
   useEffect(()=>{setFull(false);},[selected.s]);
 
   // Reset to first chart timeframe when ticker changes
-  useEffect(()=>{ setTf("5m"); },[selected.s]);
+  useEffect(()=>{ setTf("1D"); },[selected.s]);
 
   useEffect(()=>{
     let cancelled=false;const sym=selected.s;
@@ -3600,7 +3793,24 @@ function StockDetail({selected,names,T,onClose,onSetAlert,health,healthLoading,a
   const pH=(h)=>h+38;
   const panelTotal=(ind.volume?pH(mobW?70:96):0)+(ind.macd?pH(mobW?90:120):0)+(ind.rsi?pH(mobW?90:120):0);
   const topUsed=(shortH?44:56)+(shortH?40:mobW?100:56)+(mobW||shortH?(shortH?44:86):64)+16;
-  const fullH=shortH?Math.max(200,win.h-topUsed):Math.max(240,Math.round((win.h-topUsed)*0.55),win.h-topUsed-panelTotal);
+  // Fullscreen: measure the real space and fit chart + indicator panels without scrolling
+  const fsArea=useRef(null),fsCtl=useRef(null),fsRead=useRef(null);
+  const [fsD,setFsD]=useState({h:0,c:0,r:0});
+  useEffect(()=>{
+    if(!full)return undefined;
+    const m=()=>{const a=fsArea.current;if(!a)return;setFsD(pv=>{const n={h:a.clientHeight,c:fsCtl.current?fsCtl.current.offsetHeight:0,r:fsRead.current?fsRead.current.offsetHeight:0};return pv.h===n.h&&pv.c===n.c&&pv.r===n.r?pv:n;});};
+    m();const t=setTimeout(m,200);window.addEventListener("resize",m);
+    let ro;if(typeof ResizeObserver!=="undefined"){ro=new ResizeObserver(m);[fsArea,fsCtl,fsRead].forEach(r=>r.current&&ro.observe(r.current));}
+    return()=>{clearTimeout(t);window.removeEventListener("resize",m);if(ro)ro.disconnect();};
+  },[full,win.w,win.h]);
+  const nPan=(ind.volume?1:0)+(ind.macd?1:0)+(ind.rsi?1:0);
+  const OVH=shortH?29:40;
+  const availH=fsD.h>0?fsD.h-fsD.c-fsD.r-(nPan>0?(shortH?20:38):(shortH?10:16)):win.h-topUsed;
+  const side=shortH&&nPan>0&&win.w>=640; // short landscape: indicators sit beside the chart
+  const phFull=side?Math.max(26,Math.floor((availH-14-NAV_H)/nPan)-OVH):nPan?Math.max(shortH?26:34,Math.min(mobW?72:120,Math.floor(availH*(shortH?0.36:0.4)/nPan-OVH))):0;
+  const fullH=fsD.h>0
+    ?side?Math.max(120,availH-14-NAV_H):Math.max(shortH?96:150,availH-nPan*(phFull+OVH)-14-NAV_H)
+    :(shortH?Math.max(200,win.h-topUsed):Math.max(240,Math.round((win.h-topUsed)*0.55),win.h-topUsed-panelTotal));
   const chartBox=(big)=>(
     <div style={{background:T.surface,borderRadius:12,padding:big?"6px 6px":"10px 8px",marginBottom:big?0:8,border:`1px solid ${T.border}`,boxShadow:big?"none":T.shadow,minHeight:big?0:220,position:"relative",overflow:"hidden"}}>
       {chartLoading&&chartData.length>0&&<div style={{position:"absolute",left:0,right:0,top:0,height:2,background:T.border,zIndex:5}}><div style={{height:"100%",width:"35%",background:T.accent||T.up,animation:"tfbar 1s ease-in-out infinite"}}/></div>}
@@ -3613,18 +3823,18 @@ function StockDetail({selected,names,T,onClose,onSetAlert,health,healthLoading,a
           <LoadTimer T={T} label="Loading chart" expected={4}/>
          </div>
         :chartData.length>0&&(chartMode==="candle"
-          ?<CandleChart data={chartData} showEMA={ind.ema} showSupport={ind.support} srLevels={sr} showVWAP={ind.vwap} showBB={ind.bb} signals={signals} showSignals={ind.signals} showVolProfile={ind.volProfile} T={T} symbol={selected.s} tf={chartTf} onRes={onRes} initWin={initWin} canFiner={canFiner} canCoarser={canCoarser} onView={(a,b,n)=>setView(v=>v&&v.a===a&&v.b===b&&v.n===n?v:{a,b,n})} chartH={big?fullH:(mobW?300:260)} big={big} fs={big?(mobW?1.1:1.3):1} hideTip={big} onHover={big?setHoverBar:undefined}/>
-          :<LineChartView data={chartData} showEMA={ind.ema} showSupport={ind.support} srLevels={sr} showVWAP={ind.vwap} showBB={ind.bb} signals={signals} showSignals={ind.signals} T={T} height={big?fullH:195} accent={isUp?T.up:T.down}/>
+          ?<CandleChart data={chartData} showEMA={ind.ema} showSupport={ind.support} srLevels={sr} showVWAP={ind.vwap} showBB={ind.bb} signals={signals} showSignals={ind.signals} showVolProfile={ind.volProfile} showTrends={ind.trends} prevClose={(chartTf==="1D"||chartTf==="1m")?(selected.pc>0?selected.pc:(PREV_CLOSE[selected.s]||0)):0} T={T} symbol={selected.s} tf={chartTf} onRes={onRes} initWin={initWin} canFiner={canFiner} canCoarser={canCoarser} onView={(a,b,n)=>setView(v=>v&&v.a===a&&v.b===b&&v.n===n?v:{a,b,n})} chartH={big?fullH:(mobW?300:260)} big={big} fs={big?(mobW?1.1:1.3):1} hideTip={big} onHover={big?setHoverBar:undefined}/>
+          :<LineChartView data={chartData} showEMA={ind.ema} showSupport={ind.support} srLevels={sr} showVWAP={ind.vwap} showBB={ind.bb} signals={signals} showSignals={ind.signals} T={T} height={big?fullH:195} accent={isUp?T.up:T.down} prevClose={(chartTf==="1D"||chartTf==="1m")?(selected.pc>0?selected.pc:(PREV_CLOSE[selected.s]||0)):0}/>
         )
       }
     </div>
   );
-  const pnlStyle={background:T.surface,borderRadius:10,padding:"10px 8px 6px",marginBottom:8,border:`1px solid ${T.border}`};
+  const pnlStyle={background:T.surface,borderRadius:10,padding:full&&shortH?"3px 6px 1px":"10px 8px 6px",marginBottom:full&&shortH?4:8,border:`1px solid ${T.border}`};
   const pnlLbl={fontSize:big=>big?11:8,color:T.textSub,paddingLeft:4,marginBottom:3,textTransform:"uppercase",letterSpacing:"0.07em",fontFamily:T.sans};
   const panels=(big)=>(<>
-    {ind.volume&&<div style={pnlStyle}><div style={{...pnlLbl,fontSize:big?11:8}}>Volume</div><VolumePanel data={panelData} T={T} h={big?(mobW?70:96):50} fs={big?10:0}/></div>}
-    {ind.macd&&<div style={pnlStyle}><div style={{...pnlLbl,fontSize:big?11:8}}>MACD (12, 26, 9)</div><MACDPanel data={panelData} T={T} h={big?(mobW?90:120):70} fs={big?10:0}/></div>}
-    {ind.rsi&&(()=>{const last=chartData.filter(d=>d.rsi!=null).at(-1)?.rsi;return(<div style={pnlStyle}><div style={{...pnlLbl,fontSize:big?11:8}}>RSI (14) <span style={{color:last>=70?T.down:last<=30?T.up:T.ema9,marginLeft:4}}>{last?.toFixed(1)}</span></div><RSIPanel data={panelData} T={T} h={big?(mobW?90:120):80} fs={big?10:0}/></div>);})()}
+    {ind.volume&&<div style={pnlStyle}><div style={{...pnlLbl,fontSize:big?11:8}}>Volume</div><VolumePanel data={panelData} T={T} h={big?phFull:50} fs={big?10:0}/></div>}
+    {ind.macd&&<div style={pnlStyle}><div style={{...pnlLbl,fontSize:big?11:8}}>MACD (12, 26, 9)</div><MACDPanel data={panelData} T={T} h={big?phFull:70} fs={big?10:0}/></div>}
+    {ind.rsi&&(()=>{const last=chartData.filter(d=>d.rsi!=null).at(-1)?.rsi;return(<div style={pnlStyle}><div style={{...pnlLbl,fontSize:big?11:8}}>RSI (14) <span style={{color:last>=70?T.down:last<=30?T.up:T.ema9,marginLeft:4}}>{last?.toFixed(1)}</span></div><RSIPanel data={panelData} T={T} h={big?phFull:80} fs={big?10:0}/></div>);})()}
   </>);
   return(
     <div style={{animation:"fadeUp 0.18s ease"}}>
@@ -3636,6 +3846,7 @@ function StockDetail({selected,names,T,onClose,onSetAlert,health,healthLoading,a
               <span style={{fontFamily:T.sans,fontSize:26,fontWeight:700,color:T.text,fontVariantNumeric:"tabular-nums"}}>{selected.p<1?`$${selected.p.toFixed(4)}`:`$${f2(selected.p)}`}</span>
               <DailyChange p={selected.p} pc={selected.pc} T={T} size="lg"/>
             </div>
+            <SessionLine sym={selected.s} tick={chartData.length} pc={selected.pc} T={T}/>
           </div>
           <div style={{display:"flex",gap:6,alignItems:"flex-start"}}>
             {onSetAlert&&(()=>{const ha=getAlerts().some(a=>a.symbol===selected.s&&!a.triggered);return(<button onClick={onSetAlert} title={ha?"Alert set":"Set price alert"} style={{padding:"5px 8px",borderRadius:8,border:`1px solid ${ha?T.accent:T.border}`,background:ha?`${T.accent}15`:T.surfaceB,color:ha?T.accent:T.textSub,cursor:"pointer",display:"flex",alignItems:"center",gap:5,fontSize:11,fontFamily:T.sans}}>{ha?<I.BellAlert s={12} c={T.accent}/>:<I.Bell s={12}/>}{ha?"Alert set":"Alert"}</button>);})()}
@@ -3664,18 +3875,27 @@ function StockDetail({selected,names,T,onClose,onSetAlert,health,healthLoading,a
             {win.h>win.w&&win.w<640&&<span style={{fontSize:10,color:T.textSub}}>Rotate for a wider view</span>}
             <button onClick={()=>setFull(false)} aria-label="Exit full screen" style={{display:"flex",alignItems:"center",gap:6,padding:"8px 12px",minHeight:40,borderRadius:10,border:`1px solid ${T.border}`,background:T.surfaceB,color:T.text,cursor:"pointer",fontSize:12,fontWeight:600,fontFamily:T.sans}}><I.X s={12}/> Close</button>
           </div>
-          <div style={{flex:1,minHeight:0,overflowY:"auto",overscrollBehavior:"contain",WebkitOverflowScrolling:"touch"}}>
-            <div style={{padding:"8px 10px 0",overflowX:"auto"}}>
+          <div style={{display:"flex",flex:1,minHeight:0}}>
+          <div ref={fsArea} style={{flex:1,minWidth:0,minHeight:0,overflowY:"auto",overscrollBehavior:"contain",WebkitOverflowScrolling:"touch"}}>
+            <div ref={fsCtl} style={{padding:"8px 10px 0",overflowX:"auto"}}>
               <ChartControls tf={tf} setTf={pickTf} chartMode={chartMode} setChartMode={setChartMode} ind={ind} toggleInd={toggleInd} T={T} compact={shortH}/>
             </div>
-            <div style={{position:"sticky",top:0,zIndex:15}}><ReadoutBar bar={hoverBar} last={chartData.at(-1)} T={T} compact={win.w<640||shortH}/></div>
-            <div style={{padding:"6px 8px 0"}}>{chartBox(true)}</div>
-            <div style={{padding:"8px 8px 12px"}}>{panels(true)}</div>
+            <div ref={fsRead} style={{position:"sticky",top:0,zIndex:15}}><ReadoutBar bar={hoverBar} last={chartData.at(-1)} T={T} compact={win.w<640||shortH}/></div>
+            {side
+              ?<div style={{display:"flex",gap:8,padding:"6px 8px 8px",alignItems:"flex-start"}}>
+                <div style={{flex:"1.7 1 0",minWidth:0}}>{chartBox(true)}</div>
+                <div style={{flex:"1 1 0",minWidth:0}}>{panels(true)}</div>
+              </div>
+              :<><div style={{padding:"6px 8px 0"}}>{chartBox(true)}</div>
+                {nPan>0&&<div style={{padding:"8px 8px 12px"}}>{panels(true)}</div>}</>}
+          </div>
+          {win.w>=980&&win.h>=520&&peers&&peers.length>1&&<PeersPanel T={T} peers={peers} indexRows={indexRows} current={selected.s} onSwitch={onSwitch}/>}
           </div>
         </FullChartShell>
       )}
       {/* ── AI Analysis ──────────────────────────────── */}
       {/* ── Stock Insights ────────────────────────────── */}
+      {value&&value.verdict&&<div style={{background:T.surface,border:`1px solid ${T.border}`,borderRadius:12,padding:"10px 14px",marginBottom:10}}><div style={{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center",marginBottom:4}}><ValueChips v={value} T={T}/>{(()=>{const f=fitFor(value,st);return f?<Chip c={fitColor(f,T)}>★ {f.label} for you</Chip>:null;})()}</div><WhyRating v={value} T={T} st={st} sym={selected.s}/></div>}
       <HealthPanel h={health} loading={healthLoading} T={T}/>
       <YFInsights symbol={selected.s} price={selected.p} T={T}/>
       {/* ── AI Analysis ───────────────────────────────── */}
@@ -4153,15 +4373,15 @@ function DockBar({T,mobile,autoHide,children}){
   },[autoHide,arm]);
   const show=()=>{setHid(false);arm();};
   return(
-    <div data-dock style={{position:"sticky",bottom:navH,zIndex:35,marginTop:10,transform:hid?"translateY(calc(100% - 22px))":"none",transition:"transform .22s ease"}}
+    <div data-dock style={{position:"sticky",bottom:navH,zIndex:35,marginTop:10,transform:hid?"translateY(calc(100% - 22px))":"none",transition:"transform .22s ease",borderRadius:16,border:`1.5px solid ${T.accent}66`,background:T.surface,boxShadow:`0 -8px 28px rgba(0,0,0,.14), 0 0 0 4px ${T.accentBg}`,overflow:"hidden"}}
       onFocusCapture={()=>{focusRef.current=true;setHid(false);clearTimeout(tmRef.current);}}
       onBlurCapture={()=>{focusRef.current=false;arm();}}
       onPointerDown={()=>{if(!hid)arm();}}>
       <button type="button" aria-label={hid?"Show entry bar":"Entry bar"} aria-expanded={!hid} onClick={hid?show:undefined} tabIndex={hid?0:-1}
-        style={{display:"block",width:"100%",height:22,border:`1px solid ${T.border}`,borderBottom:"none",borderRadius:"8px 8px 0 0",background:T.surfaceB,cursor:hid?"pointer":"default",padding:0}}>
+        style={{display:"block",width:"100%",height:20,border:"none",background:"transparent",cursor:hid?"pointer":"default",padding:0}}>
         <span style={{display:"block",width:34,height:3,borderRadius:2,background:T.textSub,opacity:.6,margin:"0 auto"}}/>
       </button>
-      <div style={{background:T.surface,border:`1px solid ${T.border}`,borderTop:"none",padding:"10px 12px 10px"}}>
+      <div style={{padding:"0 14px 14px"}}>
         {children}
       </div>
     </div>
@@ -4199,14 +4419,14 @@ function ConciergePanel({T,stocks,healthMap,earnMap,symbols,embedded,mobile,deta
   const longChat=msgs.length>=4||msgs.reduce((n,m)=>n+m.text.length,0)>1800;
   const entry=(
     <>
-    <div className="cc-rail" role="group" aria-label="Suggested questions" style={{display:"flex",gap:6,overflowX:"auto",paddingBottom:8,marginBottom:2,WebkitOverflowScrolling:"touch"}}>
+    <div className="cc-rail" role="group" aria-label="Suggested questions" style={{display:"flex",gap:6,overflowX:"auto",paddingBottom:10,WebkitOverflowScrolling:"touch"}}>
       {CONCIERGE_ASKS.map(a=>(
-        <button key={a} type="button" disabled={busy} onClick={()=>pickAsk(a)} className={"cc-chip"+(picked===a?" picked":"")} style={{flex:"0 0 auto",padding:"6px 12px",borderRadius:16,border:`1px solid ${T.border}`,background:T.surfaceB,color:T.text,fontSize:11,cursor:busy?"default":"pointer",opacity:busy?0.55:1,fontFamily:T.sans,whiteSpace:"nowrap"}}>{picked===a?"✓ ":""}{a}</button>
+        <button key={a} type="button" disabled={busy} onClick={()=>pickAsk(a)} className={"cc-chip"+(picked===a?" picked":"")} style={{flex:"0 0 auto",padding:"6px 12px",borderRadius:16,border:`1px solid ${T.border}88`,background:"transparent",color:T.textSub,fontSize:11.5,cursor:busy?"default":"pointer",opacity:busy?0.55:1,fontFamily:T.sans,whiteSpace:"nowrap"}}>{picked===a?"✓ ":""}{a}</button>
       ))}
     </div>
     <form onSubmit={e=>{e.preventDefault();ask(q);}} style={{display:"flex",gap:8}}>
-      <input value={q} onChange={e=>setQ(e.target.value)} maxLength={500} placeholder="e.g. Why is NVDA moving today?" aria-label="Ask the concierge a question" style={{flex:1,minWidth:0,padding:"9px 12px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surfaceB,color:T.text,fontSize:13,fontFamily:T.sans,outline:"none"}}/>
-      <button type="submit" disabled={busy||q.trim().length<2} className={"cc-send"+(sent?" sent":"")} style={{padding:"9px 16px",borderRadius:8,border:"none",background:T.accent,color:T.accentInk,fontSize:12,fontWeight:600,cursor:busy||q.trim().length<2?"default":"pointer",opacity:busy||q.trim().length<2?0.5:1,fontFamily:T.sans}}>Ask</button>
+      <input className="cc-input" value={q} onChange={e=>setQ(e.target.value)} maxLength={500} placeholder={mobile?"Ask about any stock…":"Ask anything, e.g. Why is NVDA moving today?"} aria-label="Ask the concierge a question" style={{flex:1,minWidth:0,padding:"14px 16px",borderRadius:12,border:`1.5px solid ${T.border}`,background:T.bg,color:T.text,fontSize:16,fontFamily:T.sans,outline:"none"}}/>
+      <button type="submit" disabled={busy||q.trim().length<2} className={"cc-send"+(sent?" sent":"")} style={{padding:"14px 22px",borderRadius:12,border:"none",background:T.accent,color:T.accentInk,fontSize:14,fontWeight:700,cursor:busy||q.trim().length<2?"default":"pointer",opacity:busy||q.trim().length<2?0.45:1,fontFamily:T.sans,boxShadow:q.trim().length>=2&&!busy?`0 4px 14px ${T.accent}55`:"none"}}>Ask</button>
     </form>
     <div style={{padding:"6px 2px 0",fontSize:10,color:T.textSub,lineHeight:1.5}}>{plan&&plan.limit?<b style={{fontFamily:T.mono,color:T.text}}>{plan.left} of {plan.limit} answers left today ({plan.tier}). </b>:null}AI can be wrong or out of date. Check the sources. Educational tool, not financial advice.</div>
     </>
@@ -4219,7 +4439,7 @@ function ConciergePanel({T,stocks,healthMap,earnMap,symbols,embedded,mobile,deta
         {!embedded&&<span style={{fontSize:11,color:T.textSub}}>{open?"Hide":"Show"}</span>}
       </Head>
       {(embedded||open)&&(
-        <div style={{borderTop:`1px solid ${T.border}`}}>
+        <div style={{borderTop:`1px solid ${T.border}44`}}>
           <div style={{maxHeight:embedded?"none":420,minHeight:embedded?260:0,overflowY:embedded?"visible":"auto",padding:"12px 16px",display:"flex",flexDirection:"column",gap:10}}>
             {msgs.length===0&&(
               <div className="cc-msg" style={{fontSize:12,color:T.textSub,lineHeight:1.55}}>Tap a suggestion below, or type your own question. Answers use live quotes, the news and the web, and cite sources.</div>
@@ -4306,7 +4526,7 @@ const ACCENTS={
   blue:{n:"Blue",d:["#6BA3F5","#071A33"],l:["#2A56B0","#FFFFFF"]},
   rose:{n:"Rose",d:["#F28BA8","#2A0A14"],l:["#B4304F","#FFFFFF"]},
 };
-const DEFAULT_PREFS={mode:"dark",accent:"purple",shade:0,contrast:0,text:100,motion:1,refresh:30,start:"last",ccDetail:"standard"};
+const DEFAULT_PREFS={mode:"dark",accent:"purple",shade:0,contrast:0,text:100,motion:1,refresh:30,start:"last",ccDetail:"standard",risk:"balanced",horizon:"medium"};
 function loadPrefs(){
   let o={};
   try{o=JSON.parse(localStorage.getItem("screener_prefs")||"{}")||{};}catch{}
@@ -4430,12 +4650,16 @@ function SettingsPanel({T,prefs,setPref,resetPrefs,autoRefresh,setAutoRefresh,mo
         <SetRow T={T} label="Text size"><Seg T={T} label="Text size" value={prefs.text} onChange={v=>setPref("text",v)} options={[[92,"Small"],[100,"Default"],[110,"Large"],[120,"Larger"]]}/></SetRow>
         <SetRow T={T} label="Animations" hint="Turn off pulses and transitions."><Seg T={T} label="Animations" value={prefs.motion} onChange={v=>setPref("motion",v)} options={[[1,"On"],[0,"Off"]]}/></SetRow>
       </SetCard>
+      <SetCard T={T} title="Your investing style" hint="Value picks and Options ideas are ranked for how you invest. This only changes the order and the notes, never the data.">
+        <SetRow T={T} label="Comfort with risk" hint="Conservative favors steady, defensive companies and selling options for income. Aggressive favors fast growth and momentum."><Seg T={T} label="Risk comfort" value={prefs.risk||"balanced"} onChange={v=>setPref("risk",v)} options={RISK_OPTS}/></SetRow>
+        <SetRow T={T} label="Time horizon" hint="Short horizons care more about the current trend. Long horizons care more about business quality."><Seg T={T} label="Time horizon" value={prefs.horizon||"medium"} onChange={v=>setPref("horizon",v)} options={HORIZON_OPTS}/></SetRow>
+      </SetCard>
       <PlanCard T={T}/>
       <SetCard T={T} title="Data and AI" hint="How often things update, and how the Concierge answers.">
         <SetRow T={T} label="Auto-refresh prices" hint="Also available as the Auto button in the header."><Seg T={T} label="Auto-refresh" value={autoRefresh} onChange={setAutoRefresh} options={[[false,"Off"],[true,"On"]]}/></SetRow>
         <SetRow T={T} label="Refresh rate" hint="Faster uses more of your data-provider quota."><Seg T={T} label="Refresh rate" value={prefs.refresh} onChange={v=>setPref("refresh",v)} options={[[15,"15 s"],[30,"30 s"],[60,"1 min"],[300,"5 min"]]}/></SetRow>
         <SetRow T={T} label="Concierge answers" hint="Shorter answers are faster and cost less."><Seg T={T} label="Concierge answer length" value={prefs.ccDetail} onChange={v=>setPref("ccDetail",v)} options={[["brief","Brief"],["standard","Standard"],["detailed","Detailed"]]}/></SetRow>
-        <SetRow T={T} label="Open on" hint="Which section shows when you start the app."><Seg T={T} label="Start section" value={prefs.start} onChange={v=>setPref("start",v)} options={[["last","Last used"],["watchlist","Watchlist"],["overview","Overview"],["earnings","Earnings"]]}/></SetRow>
+        <SetRow T={T} label="Open on" hint="Which section shows when you start the app."><Seg T={T} label="Start section" value={prefs.start} onChange={v=>setPref("start",v)} options={[["last","Last used"],["watchlist","Watchlist"],["home","Home"],["discover","Discover"]]}/></SetRow>
       </SetCard>
       <SetCard T={T} title="Daily newsletter" hint="A weekday morning AI brief for the list you are viewing. You confirm by email first and can unsubscribe in one click.">
         <EmailDigestPanel inline embedded mobile={mobile} T={T} symbols={symbols} listName={listName}/>
@@ -4883,18 +5107,437 @@ function PaperPanel({T,active,names,healthMap,earnMap,onOpen,mobile}){
   );
 }
 
+/* ════════════════════════════════════════════════════
+   VALUE PROFILE — quality, valuation, trend, cyclical vs defensive
+════════════════════════════════════════════════════ */
+const CYC_SECTORS=["disc","ind","energy","fin"],DEF_SECTORS=["staples","health","util"],GROWTH_SECTORS=["tech","comm","disc"];
+function valueProfile(f,sector){
+  if(!f||(!f.hasMetrics&&!f.tech))return null;
+  const pe=f.pe,peg=f.peg,nm=f.netMarginPct,rg=f.revGrowthPct,eg=f.epsGrowthPct,de=f.debtToEquity,cov=f.interestCoverage,fcf=f.fcfTTM;
+  let earned=0,possible=0;const why=[],warn=[],parts=[];
+  const part=(label,got,max,note)=>parts.push({label,got,max,note});
+  const add=(label,max,pts,note)=>{possible+=max;earned+=pts;parts.push({label,got:pts,max,note});};
+  if(nm!=null){const pts=nm>=20?25:nm>=10?18:nm>=5?10:nm>0?5:0;add("Profit margin",25,pts,`Keeps ${nm.toFixed(0)}% of sales as profit`);if(nm>=15)why.push(`Strong profit margin (${nm.toFixed(0)}%)`);else if(nm<0)warn.push("Losing money");}
+  if(rg!=null){const pts=rg>=15?20:rg>=7?14:rg>=2?8:rg>=0?4:0;add("Sales growth",20,pts,`Sales ${rg>=0?"up":"down"} ${Math.abs(rg).toFixed(0)}% a year`);if(rg>=10)why.push(`Sales growing ${rg.toFixed(0)}% a year`);else if(rg<0)warn.push(`Sales shrinking (${rg.toFixed(0)}%)`);}
+  if(eg!=null){const pts=eg>=15?10:eg>=5?6:eg>0?3:0;add("Earnings growth",10,pts,`Earnings ${eg>=0?"up":"down"} about ${Math.abs(eg).toFixed(0)}% a year`);if(eg>=12)why.push(`Earnings growing about ${eg.toFixed(0)}% a year`);}
+  if(sector!=="fin"&&de!=null&&de>=0){const pts=de<1?15:de<2?9:de<3?4:0;add("Debt",15,pts,`Owes ${de.toFixed(1)}x its equity (lower is safer)`);if(de<0.6)why.push("Low debt");else if(de>=2)warn.push(`High debt (${de.toFixed(1)}x equity)`);}
+  if(cov!=null){add("Interest cover",5,cov>=8?5:cov>=3?2:0,`Earns ${cov.toFixed(1)}x its interest bill`);}
+  if(fcf!=null){add("Free cash flow",15,fcf>0?15:0,fcf>0?"Cash left over after spending on the business":"Spending more cash than it brings in");if(fcf>0)why.push("Generates free cash flow");else warn.push("Burning cash");}
+  const d=f.ratingDrift;if(d){add("Analyst mood",5,d.delta>=0?5:d.delta>-0.25?2:0,d.delta>=0?"Analyst ratings steady or improving":"Analyst ratings slipping");if(d.delta<=-0.25)warn.push("Analysts getting less positive");}
+  const quality=possible>=40?Math.round(100*earned/possible):null;
+  const fair=GROWTH_SECTORS.includes(sector)?28:20;
+  let val=null;
+  if(pe!=null&&pe>0){
+    if(pe<=fair*0.75||(peg!=null&&peg>0&&peg<=1.1))val="cheap";
+    else if(pe<=fair*1.15||(peg!=null&&peg>0&&peg<=1.8))val="fair";
+    else if(pe<=fair*1.8)val="rich";else val="pricey";
+  }else if(pe!=null)val="noearn";
+  if(val==="cheap")why.push(`Priced low for its earnings (P/E ${pe.toFixed(1)}${peg!=null&&peg>0?`, PEG ${peg.toFixed(1)}`:""})`);
+  else if(val==="fair")why.push(`Fairly priced (P/E ${pe.toFixed(1)})`);
+  else if(val==="rich"||val==="pricey")warn.push(`Expensive for its earnings (P/E ${pe.toFixed(1)})`);
+  let verdict=null;
+  if(quality!=null){
+    if(quality>=68&&(val==="cheap"||(val==="fair"&&peg!=null&&peg>0&&peg<=1.3)))verdict="great";
+    else if(quality>=55&&(val==="cheap"||val==="fair"))verdict="good";
+    else if(quality>=55&&(val==="rich"||val==="pricey"))verdict="pricey";
+    else if(quality<40)verdict="weak";
+    else verdict="mixed";
+  }
+  const t=f.tech||{};const px=t.price,r13=f.ret13w;
+  let trend="range";
+  if(r13!=null){
+    if(r13>=6&&(!f.w52High||!px||px>=f.w52High*0.85))trend="up";
+    else if(r13<=-8||(f.w52Low&&px&&px<=f.w52Low*1.1&&r13<0))trend="down";
+  }
+  let style=null;
+  if(sector)style=CYC_SECTORS.includes(sector)?"Cyclical":DEF_SECTORS.includes(sector)?"Defensive":"Growth";
+  else if(f.beta!=null)style=f.beta>=1.3?"Cyclical":f.beta<=0.8?"Defensive":null;
+  const vs={cheap:100,fair:70,rich:40,pricey:10,noearn:20}[val];
+  const score=Math.round((quality==null?0:quality)*0.6+(vs==null?30:vs)*0.4);
+  return{quality,val,verdict,trend,style,score,pe,peg,why,warn,parts,fair,rg,eg,nm,de,r13,rsi:t.rsi,px,hi:f.w52High,lo:f.w52Low,beta:f.beta};
+}
+/* ── Personal fit: tilt the same scores toward the user's risk comfort and time horizon ── */
+const RISK_OPTS=[["conservative","Conservative"],["balanced","Balanced"],["aggressive","Aggressive"]];
+const HORIZON_OPTS=[["short","Weeks to months"],["medium","1–3 years"],["long","5+ years"]];
+function fitFor(v,st){
+  if(!v||v.quality==null)return null;
+  const risk=(st&&st.risk)||"balanced",hz=(st&&st.horizon)||"medium";
+  const Q=v.quality,V={cheap:100,fair:70,rich:40,pricey:10,noearn:20}[v.val];
+  const Vv=V==null?30:V,Tt={up:100,range:55,down:10}[v.trend]||55;
+  const G=Math.max(0,Math.min(100,(v.rg||0)*5+(v.eg||0)*2));
+  let S=v.style==="Defensive"?90:v.style==="Cyclical"?40:v.style==="Growth"?55:60;
+  if(v.beta!=null)S+=v.beta<=0.9?10:v.beta>=1.3?-15:0;
+  if(v.de!=null)S+=v.de<0.6?5:v.de>=2?-15:0;
+  S=Math.max(0,Math.min(100,S));
+  const W={conservative:{Q:.35,V:.25,S:.30,T:.05,G:.05},balanced:{Q:.35,V:.25,S:.12,T:.13,G:.15},aggressive:{Q:.20,V:.10,S:0,T:.30,G:.40}}[risk];
+  const w=Object.assign({},W);
+  if(hz==="short"){w.T+=.15;w.V=Math.max(0,w.V-.10);w.Q=Math.max(0,w.Q-.05);}
+  if(hz==="long"){const t=Math.min(w.T,.10);w.T-=t;w.Q+=t;}
+  const tot=w.Q+w.V+w.S+w.T+w.G;
+  const score=Math.round((w.Q*Q+w.V*Vv+w.S*S+w.T*Tt+w.G*G)/tot);
+  const notes=[];
+  if(risk==="conservative"){
+    if(v.style==="Defensive")notes.push("Defensive business: steadier than most, which suits a cautious investor");
+    if(v.style==="Cyclical")notes.push("Cyclical: swings with the economy, more bumpy than a conservative profile likes");
+    if(v.beta!=null&&v.beta>=1.3)notes.push(`Moves ${v.beta.toFixed(1)}x the market, which can feel rough`);
+    if(v.de!=null&&v.de>=2)notes.push("Carries a lot of debt");
+  }
+  if(risk==="aggressive"){
+    if(v.rg!=null&&v.rg>=12)notes.push(`Fast sales growth (${v.rg.toFixed(0)}%) fits an aggressive style`);
+    if(v.trend==="up")notes.push("Strong momentum");
+    if(v.style==="Defensive")notes.push("Slow and steady: may feel too tame for an aggressive style");
+  }
+  if(risk==="balanced"&&v.verdict==="great")notes.push("Good quality at a fair price, a solid core holding");
+  if(hz==="short"){
+    if(v.trend==="up")notes.push("Trending up, which helps over weeks to months");
+    if(v.trend==="down")notes.push("In a downtrend, which works against a short horizon");
+  }
+  if(hz==="long"){
+    if(Q>=68)notes.push("Strong business, the kind that can compound over many years");
+    if(v.val==="pricey"||v.val==="rich")notes.push("Pricey today, which can drag on long-run returns");
+  }
+  const label=score>=70?"Strong fit":score>=55?"Decent fit":"Stretch";
+  return{score,label,notes:notes.slice(0,3),risk,hz};
+}
+const fitColor=(f,T)=>!f?T.textSub:f.score>=70?T.up:f.score>=55?T.accent:"#F59E0B";
+function StyleBar({T,st,setStyle,compact}){
+  return(<div style={{display:"flex",flexWrap:"wrap",gap:"8px 14px",alignItems:"center"}}>
+    <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}><span style={{fontSize:11,color:T.textSub,fontWeight:600}}>Comfort with risk</span><Seg T={T} label="Risk comfort" value={st.risk} onChange={v=>setStyle("risk",v)} options={RISK_OPTS}/></div>
+    <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}><span style={{fontSize:11,color:T.textSub,fontWeight:600}}>Time horizon</span><Seg T={T} label="Time horizon" value={st.horizon} onChange={v=>setStyle("horizon",v)} options={HORIZON_OPTS}/></div>
+  </div>);
+}
+/* "Why this rating": the exact points behind a verdict, in plain English */
+function WhyRating({v,T,st,sym,defaultOpen}){
+  const [open,setOpen]=useState(!!defaultOpen);
+  if(!v||v.quality==null)return null;
+  const V=verdictUI(T)[v.verdict]||{label:"Mixed",c:T.textSub};
+  const fit=fitFor(v,st);
+  const valTxt={cheap:"Cheap for what it earns",fair:"Fairly priced",rich:"A bit expensive",pricey:"Expensive",noearn:"No profits to price against"}[v.val];
+  const rule={great:"Great value = quality 68+ AND cheap (or fair with PEG 1.3 or lower)",good:"Good value = quality 55+ AND cheap or fairly priced",pricey:"Quality · pricey = quality 55+ but the price is high",weak:"Weak = quality under 40",mixed:"Mixed = not clearly strong, cheap or weak"}[v.verdict];
+  return(
+    <div>
+      <button onClick={()=>setOpen(o=>!o)} aria-expanded={open} style={{display:"inline-flex",alignItems:"center",gap:5,padding:"3px 0",border:"none",background:"transparent",color:T.accent,fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:T.sans}}>
+        <span style={{display:"inline-block",transition:"transform .15s",transform:open?"rotate(90deg)":"none"}}>▸</span> Why this rating{sym?` for ${sym}`:""}
+      </button>
+      {open&&(
+        <div style={{marginTop:6,padding:"10px 12px",border:`1px solid ${T.border}`,borderRadius:10,background:T.surfaceB,display:"flex",flexDirection:"column",gap:10,fontSize:11,color:T.textSub,lineHeight:1.55}}>
+          <div>
+            <div style={{display:"flex",justifyContent:"space-between",color:T.text,fontWeight:700,marginBottom:5}}><span>Business quality</span><span style={{fontVariantNumeric:"tabular-nums"}}>{v.quality} / 100</span></div>
+            {v.parts.map(pt=>(
+              <div key={pt.label} style={{marginBottom:5}}>
+                <div style={{display:"flex",justifyContent:"space-between",gap:8}}><span style={{color:T.text}}>{pt.label}</span><span style={{fontVariantNumeric:"tabular-nums"}}>{pt.got} / {pt.max}</span></div>
+                <div style={{height:3,borderRadius:2,background:T.border,margin:"2px 0 2px"}}><div style={{width:`${pt.max?100*pt.got/pt.max:0}%`,height:"100%",borderRadius:2,background:pt.got/pt.max>=0.7?T.up:pt.got/pt.max>=0.4?T.accent:T.down}}/></div>
+                <div style={{fontSize:10.5}}>{pt.note}</div>
+              </div>
+            ))}
+            <div style={{fontSize:10,opacity:.85}}>Points are scored against fixed ranges, then scaled to 100 using only the data available.</div>
+          </div>
+          <div>
+            <div style={{color:T.text,fontWeight:700,marginBottom:2}}>Price: {valTxt}</div>
+            {v.pe!=null&&v.pe>0?<div>P/E {v.pe.toFixed(1)}{v.peg!=null&&v.peg>0?`, PEG ${v.peg.toFixed(1)}`:""}. We treat about {v.fair}x as fair for this kind of business: cheap is 75% of that or less (or PEG 1.1 or lower), pricey is 1.8x or more.</div>:<div>No usable P/E, so price counts for less.</div>}
+          </div>
+          <div>
+            <div style={{display:"flex",alignItems:"center",gap:6,color:T.text,fontWeight:700,marginBottom:2}}>Verdict <Chip c={V.c}>{V.label}</Chip></div>
+            <div>{rule}.</div>
+          </div>
+          {fit&&<div>
+            <div style={{display:"flex",alignItems:"center",gap:6,color:T.text,fontWeight:700,marginBottom:2}}>Fit for you <Chip c={fitColor(fit,T)}>{fit.label} · {fit.score}</Chip></div>
+            <div>Tuned for a <b style={{color:T.text}}>{fit.risk}</b> investor with a <b style={{color:T.text}}>{(HORIZON_OPTS.find(h=>h[0]===fit.hz)||[])[1]}</b> horizon. Change this in Settings or on Discover.</div>
+            {fit.notes.map((n,i)=><div key={i} style={{color:T.text}}>• {n}</div>)}
+          </div>}
+          <div style={{fontSize:10,opacity:.85}}>Built from public company data, not a forecast. Educational screen, not financial advice.</div>
+        </div>
+      )}
+    </div>
+  );
+}
+const verdictUI=T=>({great:{label:"Great value",c:T.up},good:{label:"Good value",c:T.accent},pricey:{label:"Quality · pricey",c:"#F59E0B"},weak:{label:"Weak fundamentals",c:T.down},mixed:{label:"Mixed",c:T.textSub}});
+function Chip({c,children,title}){return(<span title={title} style={{display:"inline-flex",alignItems:"center",gap:4,padding:"1px 7px",borderRadius:10,background:`${c}18`,border:`1px solid ${c}45`,color:c,fontSize:9,fontWeight:700,letterSpacing:".04em",whiteSpace:"nowrap"}}>{children}</span>);}
+function ValueChips({v,T,mini}){
+  if(!v)return null;
+  const V=verdictUI(T)[v.verdict];
+  const showV=v.verdict&&(mini?(v.verdict==="great"||v.verdict==="good"):v.verdict!=="mixed");
+  const tr=v.trend==="up"?["↗ Trending up",T.up]:v.trend==="down"?["↘ Downtrend",T.down]:["↔ Range-bound",T.textSub];
+  const st=v.style==="Cyclical"?"#F59E0B":v.style==="Defensive"?"#60A5FA":"#A78BFA";
+  return(<>
+    {showV&&<Chip c={V.c} title={v.why.join(". ")}>{v.verdict==="great"?"◆ ":""}{V.label}</Chip>}
+    {!mini&&v.trend!=="range"&&<Chip c={tr[1]} title="Price trend over the last 13 weeks">{tr[0]}</Chip>}
+    {!mini&&v.style&&<Chip c={st} title={v.style==="Cyclical"?"Business tied to the economic cycle: does well in booms, struggles in slowdowns":v.style==="Defensive"?"Steady demand in good times and bad":"Growth-oriented business"}>{v.style}</Chip>}
+  </>);
+}
+function SubPills({T,items,value,onChange}){
+  return(<div role="tablist" style={{display:"flex",gap:8,padding:"2px 2px 12px",overflowX:"auto",scrollbarWidth:"none"}}>
+    {items.map(([id,label,badge])=>{const on=value===id;return(
+      <button key={id} role="tab" aria-selected={on} onClick={()=>onChange(id)} className="pill" style={{flexShrink:0,display:"inline-flex",alignItems:"center",gap:6,padding:"6px 14px",borderRadius:999,border:`1px solid ${on?T.accent:T.border}`,background:on?T.accentBg:T.surface,color:on?T.accent:T.textSub,fontWeight:on?700:500,fontSize:12,cursor:"pointer",fontFamily:T.sans}}>
+        {label}{badge?<span style={{fontSize:9,fontWeight:700,minWidth:15,height:15,lineHeight:"15px",textAlign:"center",padding:"0 4px",borderRadius:4,background:T.accent,color:T.accentInk}}>{badge}</span>:null}
+      </button>);})}
+  </div>);
+}
+
+/* ── Value picks (from the user's own lists) ───────────────────────── */
+function ValuePicksPanel({T,symbols,names,valueMap,priceOf,onOpen,loading,st,setStyle}){
+  const [flt,setFlt]=useState("all");
+  const rows=symbols.map(s=>{const v=valueMap[s];return{s,v,fit:fitFor(v,st)};}).filter(x=>x.v&&x.v.verdict).sort((a,b)=>(b.fit?b.fit.score:b.v.score)-(a.fit?a.fit.score:a.v.score));
+  const pass=x=>flt==="all"||(flt==="fit"&&x.fit&&x.fit.score>=70)||(flt==="great"&&(x.v.verdict==="great"||x.v.verdict==="good"))||(flt==="trend"&&x.v.trend==="up")||(flt==="cyc"&&x.v.style==="Cyclical")||(flt==="def"&&x.v.style==="Defensive");
+  const shown=rows.filter(pass);
+  const greatN=rows.filter(x=>x.v.verdict==="great").length;
+  const V=verdictUI(T);
+  const stat=(l,val)=>(<div style={{minWidth:0}}><div style={{fontSize:8,letterSpacing:".07em",textTransform:"uppercase",color:T.textSub}}>{l}</div><div style={{fontSize:12,fontWeight:700,color:T.text,fontVariantNumeric:"tabular-nums"}}>{val}</div></div>);
+  return(
+    <div>
+      <div style={{background:T.insightBg,border:`1px solid ${T.insightBorder}`,borderRadius:12,padding:"12px 16px",marginBottom:12}}>
+        <div style={{fontSize:13,fontWeight:700,color:T.text,marginBottom:4}}>Value picks from your lists</div>
+        <div style={{fontSize:12,color:T.textSub,lineHeight:1.6}}>
+          {loading&&!rows.length?"Reading fundamentals…":`${rows.length} of ${symbols.length} stocks scored · ${greatN} look like great value right now.`} We combine profit quality (margins, growth, debt, free cash) with price (P/E and PEG), then tag each stock as trending or range-bound, and cyclical or defensive.
+        </div>
+        <div style={{marginTop:10}}><StyleBar T={T} st={st} setStyle={setStyle}/></div>
+        <div style={{fontSize:11,color:T.textSub,lineHeight:1.6,marginTop:8}}><b style={{color:T.text}}>Trending</b> = up 6%+ over 13 weeks and near its 52-week high. <b style={{color:T.text}}>Cyclical</b> = rises and falls with the economy (consumer, industrial, energy, financial). <b style={{color:T.text}}>Defensive</b> = steady demand (health, staples, utilities). Educational screen, not advice.</div>
+      </div>
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}}>
+        {[["all","Best fit first"],["fit","Strong fit for me"],["great","Great / good value"],["trend","Trending up"],["cyc","Cyclical"],["def","Defensive"]].map(([k,l])=>(
+          <button key={k} onClick={()=>setFlt(k)} style={{padding:"4px 10px",borderRadius:6,border:`1px solid ${flt===k?T.accent:T.border}`,background:flt===k?`${T.accent}15`:"transparent",color:flt===k?T.accent:T.textSub,fontSize:11,cursor:"pointer",fontWeight:flt===k?700:500,fontFamily:T.sans}}>{l}</button>
+        ))}
+      </div>
+      {shown.length===0&&<div style={{padding:"24px 8px",textAlign:"center",color:T.textSub,fontSize:12}}>{loading?"Loading fundamentals for your lists…":"Nothing matches this filter yet."}</div>}
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(290px,1fr))",gap:10,alignItems:"start"}}>
+        {shown.map(({s,v,fit})=>{
+          const px=priceOf[s];const c=V[v.verdict];
+          return(
+            <div key={s} style={{background:T.surface,border:`1px solid ${v.verdict==="great"?`${T.up}66`:T.border}`,borderRadius:12,padding:"12px 14px",boxShadow:T.shadow,display:"flex",flexDirection:"column",gap:8}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",gap:8}}>
+                <div style={{minWidth:0}}>
+                  <div style={{fontSize:14,fontWeight:800,color:T.text}}>{s}</div>
+                  <div style={{fontSize:10,color:T.textSub,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{names[s]||""}</div>
+                </div>
+                <div style={{textAlign:"right"}}>
+                  {px&&px.p>0&&<div style={{fontSize:13,fontWeight:700,color:T.text,fontVariantNumeric:"tabular-nums"}}>${px.p<1?px.p.toFixed(4):f2(px.p)}</div>}
+                  {px&&px.p>0&&px.pc>0&&<DailyChange p={px.p} pc={px.pc} T={T}/>}
+                </div>
+              </div>
+              <div style={{display:"flex",gap:5,flexWrap:"wrap"}}><ValueChips v={v} T={T}/>{fit&&<Chip c={fitColor(fit,T)} title={fit.notes.join(". ")||"How well this matches your risk comfort and time horizon"}>★ {fit.label}</Chip>}</div>
+              <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6}}>
+                {stat("P/E",v.pe!=null&&v.pe>0?v.pe.toFixed(1):"–")}
+                {stat("PEG",v.peg!=null&&v.peg>0?v.peg.toFixed(1):"–")}
+                {stat("Sales",v.rg!=null?`${v.rg>=0?"+":""}${v.rg.toFixed(0)}%`:"–")}
+                {stat("Margin",v.nm!=null?`${v.nm.toFixed(0)}%`:"–")}
+              </div>
+              <div style={{height:4,borderRadius:3,background:T.border,overflow:"hidden"}} title={`Quality ${v.quality}/100`}><div style={{width:`${v.quality||0}%`,height:"100%",background:c.c}}/></div>
+              <div style={{fontSize:11,color:T.textSub,lineHeight:1.55}}>
+                {v.why.slice(0,3).map((w,i)=><div key={i} style={{color:T.text}}>＋ {w}</div>)}
+                {v.warn.slice(0,2).map((w,i)=><div key={i} style={{color:"#F59E0B"}}>！ {w}</div>)}
+              </div>
+              {fit&&fit.notes[0]&&<div style={{fontSize:11,color:T.textSub,lineHeight:1.5}}>★ {fit.notes[0]}</div>}
+              <WhyRating v={v} T={T} st={st} sym={s}/>
+              <div style={{display:"flex",gap:6,marginTop:"auto"}}>
+                <button onClick={()=>onOpen(s)} style={{padding:"5px 12px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surfaceB,color:T.text,fontSize:11,cursor:"pointer",fontWeight:600,fontFamily:T.sans}}>Open chart</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ── Options ideas ─────────────────────────────────────────────────── */
+const strikeStep=p=>p<25?0.5:p<100?1:p<250?2.5:p<500?5:10;
+const snapStrike=(x,p)=>{const s=strikeStep(p);return Math.round(x/s)*s;};
+function nextMonthly(minDays){
+  const now=new Date();
+  for(let k=0;k<9;k++){
+    const d=new Date(Date.UTC(now.getFullYear(),now.getMonth()+k,1));
+    const first=(5-d.getUTCDay()+7)%7;
+    const dt=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1+first+14));
+    const days=Math.round((dt-now)/864e5);
+    if(days>=minDays)return{date:dt.toISOString().slice(0,10),days};
+  }
+  return null;
+}
+const optDate=d=>new Date(d+"T12:00:00Z").toLocaleDateString("en-US",{month:"short",day:"numeric",timeZone:"UTC"});
+const fmtK=k=>Number.isInteger(k)?String(k):k.toFixed(2).replace(/0$/,"");
+function optionIdeas(sym,v,price,earn){
+  if(!v||!price||price<=0||!v.verdict)return[];
+  const out=[];const rsi=v.rsi;
+  let earnDays=null;if(earn&&earn.date){earnDays=Math.round((new Date(earn.date+"T12:00:00")-Date.now())/864e5);}
+  const warn=(earnDays!=null&&earnDays>=0&&earnDays<=14)?`Earnings in ${earnDays===0?"less than a day":earnDays+" day"+(earnDays>1?"s":"")}: option prices are inflated before the report and usually drop after it. Buyers often wait; sellers collect extra premium but risk a big gap.`:null;
+  const good=v.verdict==="great"||v.verdict==="good";
+  const mk=(o)=>{const ex=nextMonthly(o.minDays);if(!ex)return;out.push(Object.assign({sym,price,warn,exp:ex.date,dte:ex.days,v},o));};
+  if(good&&v.trend!=="down"&&(rsi==null||rsi<=62)){
+    mk({id:"callbuy",side:"Buy",bias:"Bullish",strategy:"Buy a call",type:"c",delta:0.6,minDays:60,strike:snapStrike(price*0.97,price),
+      why:[`${v.verdict==="great"?"Great value":"Good value"}: quality ${v.quality}/100${v.pe>0?`, P/E ${v.pe.toFixed(1)}`:""}`,v.trend==="up"?"Price is already trending up":"Stock is not in a downtrend",rsi!=null&&rsi<45?`Pulled back (RSI ${rsi.toFixed(0)}), a calmer entry`:"Expiry 60+ days out gives the idea time to work"],
+      risk:"You can lose the whole premium if the stock does not rise past the strike plus the premium by expiry.",
+      score:v.score+(rsi!=null&&rsi<45?8:0)+(v.trend==="up"?5:0)});
+  }
+  if(good){
+    mk({id:"csp",side:"Sell",bias:"Neutral to bullish",strategy:"Sell a cash-secured put",type:"p",delta:-0.25,minDays:30,strike:snapStrike(price*0.93,price),
+      why:["You get paid now to wait for a lower price on a business you would like to own",`Strike is about ${Math.round((1-snapStrike(price*0.93,price)/price)*100)}% below today's price`,"Works best when you have the cash set aside"],
+      risk:"You may have to buy 100 shares at the strike, and the stock can keep falling past it.",capital:true,
+      score:v.score-2+(rsi!=null&&rsi>50?3:0)});
+  }
+  if((v.verdict==="pricey"||(rsi!=null&&rsi>=62))&&v.quality!=null&&v.quality>=55&&v.trend!=="down"){
+    mk({id:"cc",side:"Sell",bias:"Neutral",strategy:"Sell a covered call (if you own 100 shares)",type:"c",delta:0.28,minDays:30,strike:snapStrike(price*1.06,price),
+      why:[v.verdict==="pricey"?"Quality business but priced richly, so upside may be limited":`Short-term strength (RSI ${rsi.toFixed(0)})`,"Earns income on shares you already hold"],
+      risk:"Shares can be called away if the stock rises above the strike, so you give up gains past it.",
+      score:v.score*0.8});
+  }
+  if((v.verdict==="weak"||v.verdict==="pricey")&&v.trend==="down"&&(rsi==null||rsi>35)){
+    mk({id:"putbuy",side:"Buy",bias:"Bearish (speculative)",strategy:"Buy a put",type:"p",delta:-0.4,minDays:45,strike:snapStrike(price,price),
+      why:[v.verdict==="weak"?"Weak fundamentals":"Expensive for its earnings","Stock is already in a downtrend"],
+      risk:"You can lose the whole premium if the stock stops falling. Bearish bets against the market's long-term drift are hard.",
+      score:(100-(v.quality||50))*0.6+(rsi!=null&&rsi>45?5:0)});
+  }
+  return out;
+}
+const OPT_CACHE=new Map();
+async function loadChain(sym,exp){
+  const k=sym+"|"+exp;const h=OPT_CACHE.get(k);
+  if(h&&Date.now()-h.at<300000){if(h.err)throw new Error(h.err);return h.j;}
+  const r=await fetch(`/api/events?kind=optchain&symbol=${encodeURIComponent(sym)}&exp=${exp}`,{signal:AbortSignal.timeout(12000)});
+  const j=await r.json();
+  if(!r.ok||j.error||!j.rows||!j.rows.length){OPT_CACHE.set(k,{at:Date.now(),err:j&&j.error||"no_data"});throw new Error(j&&j.error||"no_data");}
+  OPT_CACHE.set(k,{at:Date.now(),j});return j;
+}
+function pickRow(rows,idea){
+  const c=rows.filter(r=>r.r===idea.type&&((r.b||0)>0||(r.a||0)>0));
+  if(!c.length)return null;
+  const hasD=c.some(r=>r.d!=null);
+  return c.slice().sort((x,y)=>hasD?Math.abs((x.d==null?9:x.d)-idea.delta)-Math.abs((y.d==null?9:y.d)-idea.delta):Math.abs(x.k-idea.strike)-Math.abs(y.k-idea.strike))[0];
+}
+function OptionsIdeasPanel({T,symbols,names,valueMap,priceOf,earnMap,active,onOpen,onPaper,st,setStyle}){
+  const [flt,setFlt]=useState("all");
+  const [live,setLive]=useState({});   // id → row | "none"
+  const [liveOff,setLiveOff]=useState(false);
+  const ideas=useMemo(()=>{
+    const all=[];
+    symbols.forEach(s=>{const v=valueMap[s];const px=(v&&v.px)||(priceOf[s]&&priceOf[s].p);optionIdeas(s,v,px,earnMap[s]).forEach(i=>all.push(i));});
+    const rk=(st&&st.risk)||"balanced",hz=(st&&st.horizon)||"medium";
+    const adj=i=>{let a=0;
+      if(rk==="conservative"){a+=i.side==="Sell"?8:-8;if(i.id==="putbuy")a-=10;}
+      if(rk==="aggressive"){a+=i.side==="Buy"?6:-2;if(i.id==="putbuy")a+=4;}
+      if(hz==="short"&&i.dte<=45)a+=4;if(hz==="long"&&i.dte>=60)a+=4;
+      return a;};
+    all.forEach(i=>{i.fitAdj=adj(i);i.rank=i.score+i.fitAdj;});
+    return all.sort((a,b)=>b.rank-a.rank);
+  },[symbols.join(","),valueMap,priceOf,earnMap,st&&st.risk,st&&st.horizon]);// eslint-disable-line
+  const shown=ideas.filter(i=>flt==="all"||(flt==="buy"&&i.side==="Buy")||(flt==="sell"&&i.side==="Sell")).slice(0,18);
+  const shownKey=shown.map(i=>i.sym+i.id+i.exp).join(",");
+  useEffect(()=>{
+    if(!active||liveOff)return undefined;
+    let dead=false;
+    (async()=>{
+      for(const i of shown.slice(0,8)){
+        const id=i.sym+i.id;
+        if(live[id])continue;
+        try{
+          const j=await loadChain(i.sym,i.exp);if(dead)return;
+          const row=pickRow(j.rows,i);
+          setLive(p=>Object.assign({},p,{[id]:row||"none"}));
+        }catch(e){
+          if(dead)return;
+          if(/TRADIER|not set|token|401|403|provider|unconfigured|not_configured/i.test(String(e.message)))setLiveOff(true);
+          setLive(p=>Object.assign({},p,{[id]:"none"}));
+          if(/TRADIER|not set|token|401|403|not_configured/i.test(String(e.message)))return;
+        }
+      }
+    })();
+    return()=>{dead=true;};
+  },[active,shownKey,liveOff]);// eslint-disable-line
+  const sideC=s=>s==="Buy"?T.up:"#F59E0B";
+  const priceLine=(i,row)=>{
+    if(!row||row==="none")return null;
+    const bid=row.b||0,ask=row.a||0;
+    const mid=bid&&ask?(bid+ask)/2:(ask||bid);
+    const iv=row.iv!=null?` · IV ${(row.iv*100).toFixed(0)}%`:"";
+    const dl=row.d!=null?` · Δ ${row.d.toFixed(2)}`:"";
+    let main="";
+    if(i.id==="csp"){const prem=bid||mid;const ret=prem/row.k*100;main=`Collect about $${(prem*100).toFixed(0)} up front · ${ret.toFixed(1)}% in ${i.dte} days (about ${(ret*365/i.dte).toFixed(0)}% a year) · breakeven $${fmtK(+(row.k-prem).toFixed(2))}`;}
+    else if(i.id==="cc"){const prem=bid||mid;main=`Collect about $${(prem*100).toFixed(0)} · ${(prem/i.price*100).toFixed(1)}% of the share price · shares called away above $${fmtK(row.k)}`;}
+    else if(i.id==="callbuy"){const cost=ask||mid;main=`Costs about $${(cost*100).toFixed(0)} per contract · breakeven $${fmtK(+(row.k+cost).toFixed(2))} (${((row.k+cost)/i.price*100-100).toFixed(1)}% above today) · max loss = cost`;}
+    else{const cost=ask||mid;main=`Costs about $${(cost*100).toFixed(0)} per contract · breakeven $${fmtK(+(row.k-cost).toFixed(2))} · max loss = cost`;}
+    return `${main}${dl}${iv}`;
+  };
+  return(
+    <div>
+      <div style={{background:T.insightBg,border:`1px solid ${T.insightBorder}`,borderRadius:12,padding:"12px 16px",marginBottom:12}}>
+        <div style={{fontSize:13,fontWeight:700,color:T.text,marginBottom:4}}>Options ideas from your lists</div>
+        <div style={{fontSize:12,color:T.textSub,lineHeight:1.6}}>Good businesses at fair prices lend themselves to two plays: <b style={{color:T.text}}>buying calls</b> on strong, trending names, and <b style={{color:T.text}}>selling cash-secured puts</b> to get paid while you wait for a better entry. Pricey or weakening names get covered calls or a bearish put. Strikes and dates are starting points{liveOff?"":", and live prices fill in when options data is connected"}.</div>
+        {liveOff&&<div style={{fontSize:11,color:"#F59E0B",marginTop:6}}>Live option prices are not connected yet, so strikes and dates below are estimates. Connect options data in Paper trading setup to see real bids, asks and IV.</div>}
+        <div style={{marginTop:10}}><StyleBar T={T} st={st} setStyle={setStyle}/></div>
+        <div style={{fontSize:11,color:T.textSub,marginTop:6}}>Ranked for a <b style={{color:T.text}}>{st.risk}</b> investor: {st.risk==="conservative"?"selling cash-secured puts and covered calls (collecting income) comes first.":st.risk==="aggressive"?"buying calls and puts (bigger swings, bigger risk) comes first.":"a mix of income and directional ideas."}</div>
+        <div style={{fontSize:11,color:T.textSub,marginTop:6}}>Options can lose 100% of what you pay, and sold options carry large obligations. These are educational ideas, not advice. Practice in Paper trading first.</div>
+      </div>
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}}>
+        {[["all","All ideas"],["buy","Buy options"],["sell","Sell options"]].map(([k,l])=>(
+          <button key={k} onClick={()=>setFlt(k)} style={{padding:"4px 10px",borderRadius:6,border:`1px solid ${flt===k?T.accent:T.border}`,background:flt===k?`${T.accent}15`:"transparent",color:flt===k?T.accent:T.textSub,fontSize:11,cursor:"pointer",fontWeight:flt===k?700:500,fontFamily:T.sans}}>{l}</button>
+        ))}
+      </div>
+      {shown.length===0&&<div style={{padding:"24px 8px",textAlign:"center",color:T.textSub,fontSize:12}}>No ideas yet. Fundamentals for your lists are still loading, or nothing qualifies right now.</div>}
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(310px,1fr))",gap:10}}>
+        {shown.map(i=>{
+          const row=live[i.sym+i.id];const hasRow=row&&row!=="none";
+          const k=hasRow?row.k:i.strike;
+          const kind=i.type==="c"?"Call":"Put";
+          const cap=i.id==="csp"?` · cash to set aside: about $${Math.round(k*100).toLocaleString()}`:"";
+          return(
+            <div key={i.sym+i.id} style={{background:T.surface,border:`1px solid ${T.border}`,borderRadius:12,padding:"12px 14px",boxShadow:T.shadow,display:"flex",flexDirection:"column",gap:8}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8}}>
+                <div style={{display:"flex",alignItems:"baseline",gap:8,minWidth:0}}>
+                  <span style={{fontSize:14,fontWeight:800,color:T.text}}>{i.sym}</span>
+                  <span style={{fontSize:11,color:T.textSub,fontVariantNumeric:"tabular-nums"}}>${i.price<1?i.price.toFixed(4):f2(i.price)}</span>
+                </div>
+                <div style={{display:"flex",gap:5}}><ValueChips v={i.v} T={T} mini/></div>
+              </div>
+              <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                <span style={{padding:"2px 9px",borderRadius:6,background:`${sideC(i.side)}20`,border:`1px solid ${sideC(i.side)}55`,color:sideC(i.side),fontSize:10,fontWeight:800,letterSpacing:".06em",textTransform:"uppercase"}}>{i.side}</span>
+                <span style={{fontSize:13,fontWeight:700,color:T.text}}>{i.strategy}</span>
+              </div>
+              <div style={{fontSize:12,color:T.text,background:T.surfaceB,border:`1px solid ${T.border}`,borderRadius:8,padding:"7px 10px",fontVariantNumeric:"tabular-nums"}}>
+                {i.side} 1 {i.sym} {optDate(i.exp)} ${fmtK(k)} {kind} <span style={{color:T.textSub}}>· {i.dte} days · {i.bias}</span>
+                {!hasRow&&<div style={{fontSize:10,color:T.textSub,marginTop:2}}>Estimated strike. {liveOff?"":row==="none"?"No live quote found for this date.":"Checking live prices…"}</div>}
+                {hasRow&&<div style={{fontSize:11,color:T.textSub,marginTop:3,lineHeight:1.5}}>{priceLine(i,row)}</div>}
+                {cap&&<div style={{fontSize:10,color:T.textSub,marginTop:2}}>{cap.slice(3)}</div>}
+              </div>
+              <div style={{fontSize:11,lineHeight:1.55}}>
+                {i.why.map((w,n)=><div key={n} style={{color:T.text}}>＋ {w}</div>)}
+                <div style={{color:T.down}}>！ {i.risk}</div>
+                {i.warn&&<div style={{color:"#F59E0B"}}>◷ {i.warn}</div>}
+              </div>
+              <div style={{display:"flex",gap:6,marginTop:"auto"}}>
+                <button onClick={()=>onOpen(i.sym)} style={{padding:"5px 12px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surfaceB,color:T.text,fontSize:11,cursor:"pointer",fontWeight:600,fontFamily:T.sans}}>Open chart</button>
+                <button onClick={onPaper} style={{padding:"5px 12px",borderRadius:8,border:`1px solid ${T.accent}`,background:`${T.accent}15`,color:T.accent,fontSize:11,cursor:"pointer",fontWeight:700,fontFamily:T.sans}}>Practice in Paper</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function DiscoverPanel({T,sub,setSub,names,valueMap,priceOf,symbols,earnMap,active,loading,onOpen,onPaper,onAdd,tabSymbols,st,setStyle}){
+  return(
+    <div>
+      <SubPills T={T} value={sub} onChange={setSub} items={[["value","Value picks"],["playbooks","Playbooks"],["options","Options ideas"]]}/>
+      <div style={{display:sub==="value"?"block":"none"}}><ValuePicksPanel T={T} symbols={symbols} names={names} valueMap={valueMap} priceOf={priceOf} onOpen={onOpen} loading={loading} st={st} setStyle={setStyle}/></div>
+      <div style={{display:sub==="playbooks"?"block":"none"}}><PlaybooksPanel embedded T={T} names={names} tabSymbols={tabSymbols} onAdd={onAdd}/></div>
+      <div style={{display:sub==="options"?"block":"none"}}><OptionsIdeasPanel T={T} symbols={symbols} names={names} valueMap={valueMap} priceOf={priceOf} earnMap={earnMap} active={active&&sub==="options"} onOpen={onOpen} onPaper={onPaper} st={st} setStyle={setStyle}/></div>
+    </div>
+  );
+}
 const SECTIONS=[
-  {id:"overview",label:"Overview"},
+  {id:"home",label:"Home"},
   {id:"watchlist",label:"Watchlist"},
-  {id:"earnings",label:"Earnings"},
-  {id:"playbooks",label:"Playbooks"},
+  {id:"discover",label:"Discover"},
   {id:"paper",label:"Paper trading",short:"Paper"},
-  {id:"concierge",label:"Concierge"},
-  {id:"settings",label:"Settings"},
+  {id:"concierge",label:"Ask AI"},
 ];
+const normSec=v=>({overview:"home",earnings:"home",playbooks:"discover"}[v]||v);
+const validSec=v=>v==="settings"||SECTIONS.some(x=>x.id===v);
 function NavIcon({k,c}){
   const P={
     overview:"M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+    home:"M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10",
+    discover:"M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM15.5 8.5l-2 5-5 2 2-5z",
     watchlist:"M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z",
     earnings:"M7 3v3M17 3v3M4 8h16M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 13h3",
     playbooks:"M12 3l9 5-9 5-9-5zM3 13l9 5 9-5M3 17.5l9 5 9-5",
@@ -4958,6 +5601,7 @@ export default function StockScreener(){
   const isDark=prefs.mode==="auto"?sysDark:prefs.mode!=="light";
   const T=useMemo(()=>makeTheme(isDark,prefs),[isDark,prefs.accent,prefs.shade,prefs.contrast]);// eslint-disable-line
   const setPref=useCallback((k,v)=>setPrefs(p=>Object.assign({},p,{[k]:v})),[]);
+  const invStyle=useMemo(()=>({risk:prefs.risk||"balanced",horizon:prefs.horizon||"medium"}),[prefs.risk,prefs.horizon]);
   const resetPrefs=useCallback(()=>setPrefs(p=>Object.assign({},DEFAULT_PREFS,{mode:p.mode})),[]);
   const [isMobile,setIsMobile]=useState(false);
   const [names,setNames]=useState({...BASE_NAMES});
@@ -4972,7 +5616,9 @@ export default function StockScreener(){
   const [filters,setFilters]=useState({changeMin:null,changeMax:null});
   const [selectedIdx,setSelectedIdx]=useState(null);
   const [selected,setSelected]=useState(null);
-  const [sec,setSecRaw]=useState(()=>{try{const st=loadPrefs().start;if(st&&st!=="last"&&SECTIONS.some(x=>x.id===st))return st;const v=localStorage.getItem("screener_section");return SECTIONS.some(x=>x.id===v)?v:"watchlist";}catch{return"watchlist";}});
+  const [sec,setSecRaw]=useState(()=>{try{const st=normSec(loadPrefs().start);if(st&&st!=="last"&&validSec(st))return st;const v=normSec(localStorage.getItem("screener_section"));return validSec(v)?v:"watchlist";}catch{return"watchlist";}});
+  const [homeSub,setHomeSub]=useState("brief");
+  const [discSub,setDiscSub]=useState("value");
   const setSec=useCallback(v=>{setSecRaw(v);try{localStorage.setItem("screener_section",v);}catch{}if(typeof window!=="undefined"&&window.scrollTo)window.scrollTo({top:0});},[]);
   const [viewMode,setViewMode]=useState(()=>{try{return localStorage.getItem("screener_viewMode")||"grid";}catch{return"grid";}});
   const [sort,setSort]=useState(()=>{try{return localStorage.getItem("screener_sort")||"change_desc";}catch{return"change_desc";}});
@@ -5016,6 +5662,8 @@ export default function StockScreener(){
   const [earnMap,setEarnMap]=useState({});
   const [earnOnly,setEarnOnly]=useState(false);
   const [autoSym,setAutoSym]=useState(null);
+  const [fund,setFund]=useState({});
+  const valueMap=useMemo(()=>{const o={};Object.keys(fund).forEach(sy=>{const v=valueProfile(fund[sy],SECTOR_OF[sy]);if(v)o[sy]=v;});return o;},[fund]);
   const allStocks=useMemo(()=>[...curTab.stocks].sort((a,b)=>{
     const ca=pct(a.p||0,a.pc||1),cb=pct(b.p||0,b.pc||1);
     if(sort==="earn"){
@@ -5025,10 +5673,11 @@ export default function StockScreener(){
       if(eb)return 1;
       return cb-ca;
     }
+    if(sort==="value"){const va=valueMap[a.s],vb=valueMap[b.s];return (vb?vb.score:-1)-(va?va.score:-1);}
     if(sort==="change_desc")return cb-ca;
     if(sort==="change_asc") return ca-cb;
     return a.s.localeCompare(b.s);
-  }),[curTab,sort,earnMap]);
+  }),[curTab,sort,earnMap,valueMap]);
   const stocks=useMemo(()=>allStocks.filter(s=>{
     if(earnOnly&&!earnMap[s.s])return false;
     if(!s.p||!s.pc)return true;
@@ -5039,7 +5688,6 @@ export default function StockScreener(){
   }),[allStocks,filters,earnOnly,earnMap]);
 
   // Health checks (fundamentals) for the stocks in the active tab
-  const [fund,setFund]=useState({});
   const [fundLoading,setFundLoading]=useState(false);
   const [glossaryOpen,setGlossaryOpen]=useState(false);
   const [glossaryFocus,setGlossaryFocus]=useState(null);
@@ -5058,6 +5706,16 @@ export default function StockScreener(){
     Object.keys(fund).forEach(sy=>{o[sy]=computeHealth(fund[sy],SECTOR_OF[sy]);});
     return o;
   },[fund]);
+  const priceOf=useMemo(()=>{const o={};tabs.forEach(t=>t.stocks.forEach(s=>{o[s.s]=s;}));return o;},[tabs]);
+  const allSymKey=[...new Set(tabs.flatMap(t=>t.stocks.map(s=>s.s)))].join(",");
+  const [discLoading,setDiscLoading]=useState(false);
+  useEffect(()=>{
+    if(sec!=="discover"&&sec!=="home")return undefined;
+    const syms=allSymKey?allSymKey.split(","):[];if(!syms.length)return undefined;
+    let dead=false;setDiscLoading(true);
+    fetchFundamentals(syms,{onBatch:m=>{if(!dead)setFund(p=>Object.assign({},p,m));}}).catch(()=>{}).finally(()=>{if(!dead)setDiscLoading(false);});
+    return()=>{dead=true;};
+  },[sec==="discover",allSymKey]);// eslint-disable-line
   useEffect(()=>{
     const h=e=>{setGlossaryFocus(e.detail||null);setGlossaryOpen(true);};
     window.addEventListener("open-glossary",h);
@@ -5214,7 +5872,7 @@ export default function StockScreener(){
            {stocks.map(st=>(
              <GridCard key={st.s} stock={st} selected={selected?.s===st.s}
                onClick={()=>setSelected(s=>s?.s===st.s?null:st)}
-               removable={true} onRemove={()=>removeTicker(st.s)} names={names} T={T} refreshing={refreshing} health={healthMap[st.s]} earn={earnMap[st.s]}
+               removable={true} onRemove={()=>removeTicker(st.s)} names={names} T={T} refreshing={refreshing} health={healthMap[st.s]} earn={earnMap[st.s]} value={valueMap[st.s]}
                onSetAlert={()=>setAlertModal({symbol:st.s,price:st.p})}/>
            ))}
          </div>
@@ -5222,7 +5880,7 @@ export default function StockScreener(){
            {stocks.map(st=>(
              <ListRow key={st.s} stock={st} selected={selected?.s===st.s}
                onClick={()=>setSelected(s=>s?.s===st.s?null:st)}
-               removable={true} onRemove={()=>removeTicker(st.s)} names={names} T={T} refreshing={refreshing} health={healthMap[st.s]} earn={earnMap[st.s]}/>
+               removable={true} onRemove={()=>removeTicker(st.s)} names={names} T={T} refreshing={refreshing} health={healthMap[st.s]} earn={earnMap[st.s]} value={valueMap[st.s]}/>
            ))}
          </div>
       }
@@ -5255,6 +5913,10 @@ export default function StockScreener(){
         .cc-chip:not(:disabled):active{transform:scale(.95)}
         .cc-chip:focus-visible,.cc-send:focus-visible{outline:2px solid ${T.accent};outline-offset:2px}
         .cc-chip.picked{animation:ccPick .6s ease;background:${T.accentBg}!important;border-color:${T.accent}!important;color:${T.accent}!important}
+        .cc-input{transition:border-color .15s ease,box-shadow .15s ease,background .15s ease}
+        .cc-input::placeholder{color:${T.textSub};opacity:.8}
+        .cc-input:hover{border-color:${T.accent}88!important}
+        .cc-input:focus{border-color:${T.accent}!important;box-shadow:0 0 0 4px ${T.accentBg};background:${T.surface}!important}
         .cc-send{transition:transform .15s ease,opacity .15s ease,filter .15s ease}
         .cc-send:not(:disabled):hover{transform:translateY(-1px);filter:brightness(1.08)}
         .cc-send:not(:disabled):active{transform:scale(.94)}
@@ -5285,7 +5947,7 @@ export default function StockScreener(){
           <button onClick={()=>setAutoRefresh(v=>!v)} style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${autoRefresh?T.up:T.border}`,background:autoRefresh?T.upBg:"transparent",color:autoRefresh?T.up:T.textSub,fontSize:11,cursor:"pointer",fontWeight:autoRefresh?600:400}}>
             {autoRefresh?"⏱ Auto ON":"⏱ Auto"}
           </button>
-          <button onClick={()=>openGlossary(null)} style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surface,color:T.textSub,fontSize:11,cursor:"pointer",fontFamily:T.sans}}>Glossary</button>
+          {!isMobile&&<button onClick={()=>openGlossary(null)} style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surface,color:T.textSub,fontSize:11,cursor:"pointer",fontFamily:T.sans}}>Glossary</button>}
           <button onClick={()=>setShowAlertList(true)} title="View Alerts" style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surface,color:T.textSub,fontSize:14,cursor:"pointer"}}><I.Bell s={13}/></button>
           <button onClick={()=>setShowFilters(v=>!v)} style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${showFilters?T.accent:T.border}`,background:showFilters?`${T.accent}15`:T.surface,color:showFilters?T.accent:T.textSub,fontSize:11,cursor:"pointer",fontWeight:showFilters?700:400,display:"flex",alignItems:"center",gap:5}}><I.Filter s={11}/>Filter{filters.changeMin||filters.changeMax?" ✓":""}</button>
           <button onClick={()=>runRefresh(curTab.stocks)} disabled={refreshing} style={{padding:"5px 12px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surface,color:refreshing?T.textSub:T.text,fontSize:11,cursor:refreshing?"default":"pointer",display:"flex",alignItems:"center",gap:5,boxShadow:T.shadow}}>
@@ -5294,6 +5956,7 @@ export default function StockScreener(){
           <button onClick={()=>setPref("mode",isDark?"light":"dark")} style={{padding:"5px 11px",borderRadius:8,border:`1px solid ${T.border}`,background:T.surface,color:T.text,fontSize:12,cursor:"pointer",boxShadow:T.shadow}}>
             {isDark?<I.Sun s={13}/>:<I.Moon s={13}/>}
           </button>
+          <button onClick={()=>setSec("settings")} title="Settings" aria-label="Settings" style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${sec==="settings"?T.accent:T.border}`,background:sec==="settings"?`${T.accent}15`:T.surface,color:sec==="settings"?T.accent:T.text,cursor:"pointer",display:"inline-flex",alignItems:"center"}}><NavIcon k="settings" c={sec==="settings"?T.accent:T.textSub}/></button>
         </div>
       </div>
 
@@ -5301,17 +5964,20 @@ export default function StockScreener(){
       <MarketBar indices={indices} selectedIdx={selectedIdx} onSelectIdx={setSelectedIdx} T={T}/>
       {selectedIdx&&<IndexChart key={selectedIdx.s} index={selectedIdx} T={T}/>}
 
-      <SectionNav T={T} sec={sec} onSelect={setSec} mobile={isMobile} badges={{earnings:Object.keys(earnMap).length||null}}/>
+      <SectionNav T={T} sec={sec} onSelect={setSec} mobile={isMobile} badges={{}}/>
       {/* Sections stay mounted (hidden) so data keeps loading and chats/scans keep their state */}
-      <div role="tabpanel" style={{display:sec==="overview"?"block":"none"}}>
-        <DailyBrief indices={indices} stocks={allStocks} news={mktNews} T={T}/>
-        <IntelligenceFeed stocks={allStocks} news={mktNews} symbols={allSymbols} T={T}/>
+      <div role="tabpanel" style={{display:sec==="home"?"block":"none"}}>
+        <SubPills T={T} value={homeSub} onChange={setHomeSub} items={[["brief","Market brief"],["earnings","Earnings",Object.keys(earnMap).length||null]]}/>
+        <div style={{display:homeSub==="brief"?"block":"none"}}>
+          <DailyBrief indices={indices} stocks={allStocks} news={mktNews} T={T}/>
+          <IntelligenceFeed stocks={allStocks} news={mktNews} symbols={allSymbols} T={T}/>
+        </div>
+        <div style={{display:homeSub==="earnings"?"block":"none"}}>
+          <EarningsWeek embedded symbols={allSymbols} stocks={allStocks} healthMap={healthMap} names={names} T={T} onWatch={setEarnMap} onPick={pickSymbol} onAdd={sym=>addTickerBySymbol(sym)}/>
+        </div>
       </div>
-      <div role="tabpanel" style={{display:sec==="earnings"?"block":"none"}}>
-        <EarningsWeek embedded symbols={allSymbols} stocks={allStocks} healthMap={healthMap} names={names} T={T} onWatch={setEarnMap} onPick={pickSymbol} onAdd={sym=>addTickerBySymbol(sym)}/>
-      </div>
-      <div role="tabpanel" style={{display:sec==="playbooks"?"block":"none"}}>
-        <PlaybooksPanel embedded T={T} names={names} tabSymbols={curTab.stocks.map(x=>x.s)} onAdd={sym=>addTickerBySymbol(sym)}/>
+      <div role="tabpanel" style={{display:sec==="discover"?"block":"none"}}>
+        <DiscoverPanel T={T} sub={discSub} setSub={setDiscSub} names={names} valueMap={valueMap} priceOf={priceOf} symbols={allSymbols} earnMap={earnMap} active={sec==="discover"} loading={discLoading} onOpen={pickSymbol} onPaper={()=>setSec("paper")} onAdd={sym=>addTickerBySymbol(sym)} tabSymbols={curTab.stocks.map(x=>x.s)} st={invStyle} setStyle={setPref}/>
       </div>
       <div role="tabpanel" style={{display:sec==="paper"?"block":"none"}}>
         <PaperPanel T={T} active={sec==="paper"} mobile={isMobile} names={names} healthMap={healthMap} earnMap={earnMap} onOpen={sym=>{if(allSymbols.includes(sym))pickSymbol(sym);else addTickerBySymbol(sym);}}/>
@@ -5362,7 +6028,7 @@ export default function StockScreener(){
         </div>
         <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
           <span style={{fontSize:10,color:T.textSub,textTransform:"uppercase",letterSpacing:"0.05em",fontFamily:T.sans}}>Sort</span>
-          {[["change_desc","▲ Top",T.up],["change_asc","▼ Worst",T.down],["earn","Earnings","#F59E0B"],["az","A–Z",T.accent]].map(([k,l,c])=>(
+          {[["change_desc","▲ Top",T.up],["change_asc","▼ Worst",T.down],["value","◆ Value",T.up],["earn","Earnings","#F59E0B"],["az","A–Z",T.accent]].map(([k,l,c])=>(
             <button key={k} onClick={()=>setSort(k)} style={{padding:"4px 9px",borderRadius:6,border:`1px solid ${sort===k?c:T.border}`,background:sort===k?`${c}15`:"transparent",color:sort===k?c:T.textSub,fontSize:10,cursor:"pointer",fontWeight:sort===k?600:400,fontFamily:T.sans}}>{l}</button>
           ))}
           <button onClick={()=>setEarnOnly(v=>!v)} style={{padding:"4px 9px",borderRadius:6,border:`1px solid ${earnOnly?"#F59E0B":T.border}`,background:earnOnly?"#F59E0B15":"transparent",color:earnOnly?"#F59E0B":T.textSub,fontSize:10,cursor:"pointer",fontWeight:earnOnly?600:400,fontFamily:T.sans}}>Reporting this week{Object.keys(earnMap).length?` (${curTab.stocks.filter(x=>earnMap[x.s]).length})`:""}</button>
@@ -5380,13 +6046,13 @@ export default function StockScreener(){
         selected?(
           <div id="stock-detail">
             <button onClick={()=>setSelected(null)} style={{display:"flex",alignItems:"center",gap:6,padding:"8px 12px",borderRadius:10,border:`1px solid ${T.border}`,background:T.surface,color:T.textSub,fontSize:12,cursor:"pointer",marginBottom:12,boxShadow:T.shadow,fontFamily:T.sans}}>← Back</button>
-            <StockDetail selected={selected} names={names} T={T} onClose={()=>setSelected(null)} onSetAlert={()=>setAlertModal({symbol:selected.s,price:selected.p})} health={healthMap[selected.s]} healthLoading={fundLoading} autoAnalyze={autoSym===selected.s}/>
+            <StockDetail selected={selected} names={names} T={T} onClose={()=>setSelected(null)} onSetAlert={()=>setAlertModal({symbol:selected.s,price:selected.p})} health={healthMap[selected.s]} healthLoading={fundLoading} autoAnalyze={autoSym===selected.s} value={valueMap[selected.s]} st={invStyle} peers={curTab.stocks.filter(x=>x.p>0)} indexRows={indices} onSwitch={sym=>{const st=curTab.stocks.find(x=>x.s===sym);if(st){setSelected(st);setAutoSym(null);}}}/>
           </div>
         ):StockList
       ):(
         <div style={{display:"flex",gap:14,alignItems:"flex-start"}}>
           <div style={{width:selected?"clamp(330px,34%,420px)":"100%",flexShrink:0,transition:"width 0.18s"}}>{StockList}</div>
-          {selected&&<div id="stock-detail" style={{flex:1,minWidth:0}}><StockDetail selected={selected} names={names} T={T} onClose={()=>setSelected(null)} onSetAlert={()=>setAlertModal({symbol:selected.s,price:selected.p})} health={healthMap[selected.s]} healthLoading={fundLoading} autoAnalyze={autoSym===selected.s}/></div>}
+          {selected&&<div id="stock-detail" style={{flex:1,minWidth:0}}><StockDetail selected={selected} names={names} T={T} onClose={()=>setSelected(null)} onSetAlert={()=>setAlertModal({symbol:selected.s,price:selected.p})} health={healthMap[selected.s]} healthLoading={fundLoading} autoAnalyze={autoSym===selected.s} value={valueMap[selected.s]} st={invStyle} peers={curTab.stocks.filter(x=>x.p>0)} indexRows={indices} onSwitch={sym=>{const st=curTab.stocks.find(x=>x.s===sym);if(st){setSelected(st);setAutoSym(null);}}}/></div>}
         </div>
       )}
 
