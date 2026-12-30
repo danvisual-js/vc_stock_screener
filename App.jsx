@@ -267,7 +267,7 @@ function buildWatchlistItems(stocks,events,T){
 /* ════════════════════════════════════════════════════
    DAILY MARKET BRIEF — AI-generated daily dashboard summary
 ════════════════════════════════════════════════════ */
-function DailyBrief({indices,stocks,news,T}){
+function DailyBrief({indices,stocks,news,T,before,after}){
   const KEY=`daily_brief_${new Date().toDateString()}`;
   const [brief,setBrief]=useState(()=>{try{const c=localStorage.getItem(KEY);return c?JSON.parse(c):null;}catch{return null;}});
   const [loading,setLoading]=useState(false);
@@ -341,6 +341,7 @@ Write 3 concise bullets: (1) overall market direction with specific %, (2) stand
         </div>
       </div>
       <div style={{padding:"12px 14px"}}>
+        {before}
         {/* Error */}
         {error&&<div style={{fontSize:11,color:T.down,marginBottom:10,padding:"8px 10px",background:`${T.down}10`,borderRadius:6,lineHeight:1.5}}>⚠ {error}</div>}
         {/* Loading */}
@@ -358,6 +359,7 @@ Write 3 concise bullets: (1) overall market direction with specific %, (2) stand
           </div>
         )}
         {/* Brief content */}
+        {(brief?.headline||(brief?.bullets||[]).length>0)&&<div style={{fontSize:10,fontWeight:700,letterSpacing:".08em",textTransform:"uppercase",color:T.textSub,margin:"2px 0 6px"}}>✦ The short version</div>}
         {brief?.headline&&<div style={{fontSize:13,color:T.text,fontWeight:500,lineHeight:1.55,marginBottom:brief.bullets?.length?10:0,borderLeft:`3px solid ${T.accent}`,paddingLeft:10}}>{brief.headline}</div>}
         {(brief?.bullets||[]).map((b,i)=>(
           <div key={i} style={{display:"flex",gap:8,padding:"5px 0",borderBottom:i<(brief.bullets.length-1)?`1px solid ${T.border}`:"none"}}>
@@ -365,10 +367,159 @@ Write 3 concise bullets: (1) overall market direction with specific %, (2) stand
             <span style={{fontSize:11,color:T.textSub,lineHeight:1.5}}>{b}</span>
           </div>
         ))}
+        {after}
         {brief&&<div style={{display:"flex",justifyContent:"flex-end",marginTop:8}}><button onClick={()=>{setBrief(null);setError(null);try{localStorage.removeItem(KEY);}catch{}}} style={{fontSize:10,color:T.accent,background:"none",border:"none",cursor:"pointer"}}>Regenerate ↻</button></div>}
       </div>
     </div>
   );
+}
+
+/* ════════════════════════════════════════════════════
+   MARKET PULSE — mood, top-stories carousel, watchlist digest (lives inside the Daily Market Brief card)
+════════════════════════════════════════════════════ */
+const PULSE_CACHE={t:0,gen:null,key:"",wl:null};const PULSE_INFLIGHT={};
+const agoStr=ts=>{if(!ts)return"";const m=Math.max(0,Math.round((Date.now()/1000-ts)/60));return m<1?"now":m<60?`${m}m`:m<1440?`${Math.round(m/60)}h`:`${Math.round(m/1440)}d`;};
+const tickerIn=(title,syms)=>{const out=[];const t=" "+(title||"")+" ";syms.forEach(sy=>{if(new RegExp("[^A-Za-z]"+sy.replace(/[.\-]/g,"\\$&")+"(?![A-Za-z])").test(t))out.push(sy);});return out;};
+
+function usePulseNews(symbols,stocks){
+  const movers=useMemo(()=>[...stocks].filter(x=>x.p>0&&x.pc>0).sort((a,b)=>Math.abs(pct(b.p,b.pc))-Math.abs(pct(a.p,a.pc))).slice(0,6).map(x=>x.s),[stocks]);
+  const key=movers.join(",");
+  const [gen,setGen]=useState(PULSE_CACHE.gen),[wl,setWl]=useState(PULSE_CACHE.wl);
+  useEffect(()=>{
+    let dead=false;
+    const fresh=Date.now()-PULSE_CACHE.t<300000&&PULSE_CACHE.key===key;
+    if(fresh){setGen(PULSE_CACHE.gen);setWl(PULSE_CACHE.wl);return;}
+    const get=u=>fetch(u,{signal:AbortSignal.timeout(12000)}).then(r=>r.ok?r.json():[]).then(d=>Array.isArray(d)?d:[]).catch(()=>[]);
+    const run=PULSE_INFLIGHT[key]||(PULSE_INFLIGHT[key]=Promise.all([get("/api/news"),key?get(`/api/news?symbols=${encodeURIComponent(key)}`):Promise.resolve([])]).then(r=>{delete PULSE_INFLIGHT[key];return r;}));
+    run.then(([g,w])=>{
+      if(g.length||w.length){PULSE_CACHE.t=Date.now();PULSE_CACHE.gen=g;PULSE_CACHE.wl=w;PULSE_CACHE.key=key;}
+      if(dead)return;
+      setGen(g);setWl(w);
+    });
+    return()=>{dead=true;};
+  },[key]);
+  return{gen,wl};
+}
+
+function PulseMood({indices,stocks,T}){
+  const idx=indices.filter(i=>i.p>0&&i.pc>0);
+  const core=idx.filter(i=>i.s!=="VIXY");
+  const vol=idx.find(i=>i.s==="VIXY");
+  const avg=core.length?core.reduce((a,i)=>a+pct(i.p,i.pc),0)/core.length:null;
+  const vch=vol?pct(vol.p,vol.pc):null;
+  const live=stocks.filter(x=>x.p>0&&x.pc>0);
+  const up=live.filter(x=>x.p>=x.pc).length,dn=live.length-up;
+  if(avg==null&&!live.length)return null;
+  const mood=avg==null?null:avg>=0.6?["Risk-on",T.up,"Stocks are broadly higher"]:avg<=-0.6?["Risk-off",T.down,"Stocks are broadly lower"]:Math.abs(avg)<0.15?["Flat",T.textSub,"Little change so far"]:avg>0?["Leaning up",T.up,"A modest move higher"]:["Leaning down",T.down,"A modest move lower"];
+  const volTxt=vch==null?null:vch>=5?"Volatility rising: swings may get bigger":vch<=-5?"Volatility easing: calmer tape":"Volatility steady";
+  const chip=(label,v)=>{const c=v>=0?T.up:T.down;return(<div key={label} style={{flex:"1 1 0",minWidth:68,padding:"6px 8px",borderRadius:8,background:T.surfaceB,border:`1px solid ${T.border}`}}>
+    <div style={{fontSize:9,color:T.textSub,fontWeight:600,whiteSpace:"nowrap"}}>{label}</div>
+    <div style={{fontSize:12,fontWeight:700,color:c,fontVariantNumeric:"tabular-nums"}}>{v>=0?"+":""}{v.toFixed(2)}%</div></div>);};
+  return(
+    <div style={{marginBottom:12}}>
+      {mood&&<div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:8}}>
+        <span style={{display:"inline-flex",alignItems:"center",gap:6,padding:"4px 11px",borderRadius:99,background:`${mood[1]}1F`,color:mood[1],fontSize:12,fontWeight:800,border:`1px solid ${mood[1]}55`}}><span style={{width:7,height:7,borderRadius:"50%",background:mood[1]}}/>{mood[0]}</span>
+        <span style={{fontSize:12,color:T.text,fontWeight:500}}>{mood[2]}{volTxt?<span style={{color:T.textSub,fontWeight:400}}> · {volTxt}</span>:null}</span>
+      </div>}
+      <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+        {core.map(i=>chip(i.name,pct(i.p,i.pc)))}
+        {live.length>0&&<div style={{flex:"1 1 0",minWidth:92,padding:"6px 8px",borderRadius:8,background:T.surfaceB,border:`1px solid ${T.border}`}}>
+          <div style={{fontSize:9,color:T.textSub,fontWeight:600}}>Your list</div>
+          <div style={{fontSize:12,fontWeight:700,fontVariantNumeric:"tabular-nums"}}><span style={{color:T.up}}>{up} up</span><span style={{color:T.textSub}}> · </span><span style={{color:T.down}}>{dn} down</span></div></div>}
+      </div>
+    </div>
+  );
+}
+
+function StoryCard({n,T,watch}){
+  const [bad,setBad]=useState(false);
+  const sent=inferSentiment(n.title||"");const sc=sent==="bullish"?T.up:sent==="bearish"?T.down:T.textSub;
+  const hue=[...(n.publisher||"x")].reduce((a,c)=>a+c.charCodeAt(0),0)%360;
+  const tick=(n.symbols&&n.symbols.length?n.symbols:tickerIn(n.title,watch)).filter(x=>watch.includes(x)).slice(0,3);
+  return(
+    <a href={n.link} target="_blank" rel="noopener noreferrer" style={{flex:"0 0 min(268px,80%)",scrollSnapAlign:"start",textDecoration:"none",color:T.text,borderRadius:12,overflow:"hidden",border:`1px solid ${T.border}`,background:T.surface,display:"flex",flexDirection:"column",boxShadow:T.shadow}}>
+      <div style={{position:"relative",height:128,background:`linear-gradient(135deg,hsl(${hue} 45% 28%),hsl(${(hue+50)%360} 50% 18%))`,overflow:"hidden"}}>
+        {n.image&&!bad?<img src={n.image} alt="" loading="lazy" referrerPolicy="no-referrer" onError={()=>setBad(true)} style={{width:"100%",height:"100%",objectFit:"cover",display:"block"}}/>
+          :<div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",color:"rgba(255,255,255,.85)",fontSize:15,fontWeight:800,letterSpacing:".02em",padding:12,textAlign:"center"}}>{n.publisher||"Market news"}</div>}
+        <div style={{position:"absolute",left:0,right:0,bottom:0,height:54,background:"linear-gradient(transparent,rgba(0,0,0,.55))"}}/>
+        <span style={{position:"absolute",left:8,bottom:6,fontSize:10,fontWeight:700,color:"#fff"}}>{n.publisher}{n.providerPublishTime?` · ${agoStr(n.providerPublishTime)}`:""}</span>
+        <span style={{position:"absolute",right:8,top:8,fontSize:9,fontWeight:800,padding:"2px 7px",borderRadius:99,background:"rgba(0,0,0,.55)",color:sent==="neutral"?"#fff":sent==="bullish"?"#4ADE80":"#F87171",letterSpacing:".04em"}}>{sent==="bullish"?"▲ BULLISH":sent==="bearish"?"▼ BEARISH":"NEWS"}</span>
+      </div>
+      <div style={{padding:"9px 11px 11px",display:"flex",flexDirection:"column",gap:6,flex:1}}>
+        <div style={{fontSize:12.5,fontWeight:650,lineHeight:1.4,display:"-webkit-box",WebkitLineClamp:3,WebkitBoxOrient:"vertical",overflow:"hidden"}}>{n.title}</div>
+        {tick.length>0&&<div style={{display:"flex",gap:4,flexWrap:"wrap",marginTop:"auto"}}>{tick.map(x=><span key={x} style={{fontSize:10,fontWeight:700,padding:"1px 7px",borderRadius:99,background:T.accentBg,color:T.accent}}>{x}</span>)}</div>}
+      </div>
+    </a>
+  );
+}
+
+function PulseCarousel({items,watch,T}){
+  const ref=useRef(null);const [i,setI]=useState(0);
+  const onScroll=()=>{const el=ref.current;if(!el)return;const kid=el.children[0];if(!kid)return;const w=kid.getBoundingClientRect().width+10;setI(Math.round(el.scrollLeft/w));};
+  const go=d=>{const el=ref.current;if(!el)return;const kid=el.children[0];const w=kid?kid.getBoundingClientRect().width+10:260;el.scrollBy({left:d*w*(window.innerWidth>700?2:1),behavior:"smooth"});};
+  if(!items.length)return null;
+  const arrow=(d,lbl)=><button onClick={()=>go(d)} aria-label={lbl} style={{width:26,height:26,borderRadius:"50%",border:`1px solid ${T.border}`,background:T.surface,color:T.text,cursor:"pointer",fontSize:13,lineHeight:1,padding:0}}>{d<0?"‹":"›"}</button>;
+  return(
+    <div style={{marginBottom:12}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+        <span style={{fontSize:10,fontWeight:700,letterSpacing:".08em",textTransform:"uppercase",color:T.textSub}}>Top stories</span>
+        <div style={{display:"flex",gap:5,alignItems:"center"}}>
+          <span style={{fontSize:10,color:T.textSub,marginRight:4}}>{Math.min(i+1,items.length)} / {items.length}</span>{arrow(-1,"Previous stories")}{arrow(1,"Next stories")}
+        </div>
+      </div>
+      <div ref={ref} onScroll={onScroll} className="pl-car" style={{display:"flex",gap:10,overflowX:"auto",scrollSnapType:"x mandatory",WebkitOverflowScrolling:"touch",paddingBottom:4,scrollbarWidth:"none"}}>
+        {items.map(n=><StoryCard key={n.id||n.link} n={n} T={T} watch={watch}/>)}
+      </div>
+    </div>
+  );
+}
+
+function PulseWatch({stocks,wlNews,genNews,watch,onPick,T}){
+  const live=stocks.filter(x=>x.p>0&&x.pc>0).map(x=>({s:x.s,ch:pct(x.p,x.pc)})).sort((a,b)=>b.ch-a.ch);
+  // news for your stocks: dedicated watchlist feed first, else general headlines that mention a ticker you hold
+  let rows=(wlNews||[]).slice(0,4);
+  if(!rows.length)rows=(genNews||[]).map(n=>({...n,symbols:tickerIn(n.title,watch)})).filter(n=>n.symbols.length).slice(0,4);
+  if(!live.length&&!rows.length)return null;
+  const best=live[0],worst=live[live.length-1];
+  return(
+    <div style={{marginTop:12}}>
+      {live.length>0&&<>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginBottom:6,gap:8,flexWrap:"wrap"}}>
+          <span style={{fontSize:10,fontWeight:700,letterSpacing:".08em",textTransform:"uppercase",color:T.textSub}}>Your watchlist today</span>
+          {live.length>1&&<span style={{fontSize:11,color:T.textSub}}>Best <b style={{color:T.up}}>{best.s} {best.ch>=0?"+":""}{best.ch.toFixed(1)}%</b> · Weakest <b style={{color:worst.ch<0?T.down:T.textSub}}>{worst.s} {worst.ch>=0?"+":""}{worst.ch.toFixed(1)}%</b></span>}
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(74px,1fr))",gap:5}}>
+          {live.slice(0,12).map(x=>{const c=x.ch>=0?T.up:T.down;const a=Math.round(Math.min(1,Math.abs(x.ch)/3)*0x3A+0x14).toString(16).padStart(2,"0");
+            return(<button key={x.s} onClick={()=>onPick&&onPick(x.s)} title={`${x.s} ${x.ch>=0?"+":""}${x.ch.toFixed(2)}%`} style={{padding:"7px 4px",borderRadius:8,border:`1px solid ${c}40`,background:`${c}${a}`,cursor:"pointer",fontFamily:T.sans,color:T.text,textAlign:"center"}}>
+              <div style={{fontSize:11,fontWeight:800}}>{x.s}</div><div style={{fontSize:11,fontWeight:700,color:c,fontVariantNumeric:"tabular-nums"}}>{x.ch>=0?"+":""}{x.ch.toFixed(1)}%</div></button>);})}
+        </div>
+      </>}
+      {rows.length>0&&<>
+        <div style={{fontSize:10,fontWeight:700,letterSpacing:".08em",textTransform:"uppercase",color:T.textSub,margin:"12px 0 4px"}}>In the news for your stocks</div>
+        {rows.map((n,k)=>(
+          <a key={n.id||n.link||k} href={n.link} target="_blank" rel="noopener noreferrer" style={{display:"flex",gap:8,alignItems:"flex-start",padding:"7px 0",borderTop:k?`1px solid ${T.border}`:"none",textDecoration:"none",color:T.text}}>
+            <span style={{display:"flex",gap:3,flexShrink:0,minWidth:44}}>{(n.symbols||[]).slice(0,2).map(x=><span key={x} onClick={e=>{if(onPick){e.preventDefault();onPick(x);}}} style={{fontSize:10,fontWeight:800,padding:"1px 6px",borderRadius:99,background:T.accentBg,color:T.accent,cursor:"pointer"}}>{x}</span>)}</span>
+            <span style={{fontSize:12,lineHeight:1.4,flex:1,minWidth:0}}>{n.title}<span style={{color:T.textSub,fontSize:10}}> · {n.publisher} {agoStr(n.providerPublishTime)}</span></span>
+          </a>
+        ))}
+      </>}
+    </div>
+  );
+}
+
+function MarketPulse({indices,stocks,symbols,onPick,T,part}){
+  const {gen,wl}=usePulseNews(symbols,stocks);
+  const watch=symbols;
+  const stories=useMemo(()=>{
+    const all=[...(gen||[])].filter(n=>n.title&&n.link);
+    const withImg=all.filter(n=>n.image),noImg=all.filter(n=>!n.image);
+    // lead with photo stories, then top up with text-only; blend in one or two stories about your own stocks
+    const mine=(wl||[]).filter(n=>n.title&&n.link).slice(0,3);
+    const pool=[...withImg.slice(0,5),...mine,...noImg.slice(0,2),...withImg.slice(5)];
+    const seen=new Set();return pool.filter(n=>{const k=n.id||n.link;if(seen.has(k))return false;seen.add(k);return true;}).slice(0,8);
+  },[gen,wl]);
+  if(part==="top")return(<><PulseMood indices={indices} stocks={stocks} T={T}/><PulseCarousel items={stories} watch={watch} T={T}/></>);
+  return <PulseWatch stocks={stocks} wlNews={wl} genNews={gen} watch={watch} onPick={onPick} T={T}/>;
 }
 
 /* ════════════════════════════════════════════════════
@@ -411,8 +562,8 @@ function IntelligenceFeed({stocks,news,symbols,T}){
   );
 
   return(
-    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:14}}>
-      {/* Left: Watchlist movers + earnings */}
+    <div style={{display:"grid",gridTemplateColumns:"1fr",gap:10,marginBottom:14}}>
+      {/* Watchlist movers + earnings (news now lives in the Daily Market Brief carousel) */}
       <div style={{background:T.surface,border:`1px solid ${T.border}`,borderRadius:12,overflow:"hidden",boxShadow:T.shadow}}>
         <div style={{padding:"10px 12px",borderBottom:`1px solid ${T.border}`,display:"flex",justifyContent:"space-between",alignItems:"center",background:`${T.accent}08`}}>
           <span style={{fontSize:11,fontWeight:700,color:T.text,display:"flex",alignItems:"center",gap:5}}>
@@ -425,41 +576,6 @@ function IntelligenceFeed({stocks,news,symbols,T}){
             ?<div style={{padding:"4px 12px"}}><LoadTimer T={T} compact label="Loading your watchlist" expected={6}/></div>
             :watchlist.map((item,i)=>ROW(item,i,watchlist))
           }
-        </div>
-      </div>
-
-      {/* Right: News articles */}
-      <div style={{background:T.surface,border:`1px solid ${T.border}`,borderRadius:12,overflow:"hidden",boxShadow:T.shadow}}>
-        <div style={{padding:"10px 12px",borderBottom:`1px solid ${T.border}`,display:"flex",justifyContent:"space-between",alignItems:"center",background:`${T.accent}08`}}>
-          <span style={{fontSize:11,fontWeight:700,color:T.text,display:"flex",alignItems:"center",gap:5}}>
-            <I.News s={11} c={T.accent}/>Market News
-          </span>
-          <span style={{fontSize:9,color:T.textSub,fontWeight:600,textTransform:"uppercase",letterSpacing:".07em"}}>Today</span>
-        </div>
-        <div>
-          {!articles.length
-            ?<div style={{padding:"4px 12px"}}><LoadTimer T={T} compact label="Loading news" expected={6}/></div>
-            :visNews.map((n,i)=>(
-              <a key={i} href={n.url||n.link||"#"} target="_blank" rel="noreferrer"
-                style={{display:"flex",gap:8,padding:"9px 12px",borderBottom:i<visNews.length-1?`1px solid ${T.border}`:"none",textDecoration:"none",cursor:"pointer"}}>
-                <span style={{fontSize:11,color:n.sentiment==="positive"?T.up:n.sentiment==="negative"?T.down:T.textSub,flexShrink:0,paddingTop:2}}>
-                  {n.sentiment==="positive"?"↑":n.sentiment==="negative"?"↓":"·"}
-                </span>
-                <div style={{flex:1,minWidth:0}}>
-                  <div style={{fontSize:11,color:T.text,lineHeight:1.4,marginBottom:2}}>{n.h||n.title}</div>
-                  <div style={{fontSize:9,color:T.textSub}}>{n.publisher} {n.time?`· ${tAgo(n.time)}`:""}</div>
-                </div>
-              </a>
-            ))
-          }
-          {articles.length>5&&(
-            <button onClick={()=>setShowAllNews(v=>!v)}
-              style={{display:"block",width:"100%",padding:"8px",fontSize:11,fontWeight:600,
-                color:T.accent,background:"transparent",border:"none",
-                borderTop:`1px solid ${T.border}`,cursor:"pointer"}}>
-              {showAllNews?`↑ Show less`:`View ${articles.length-5} more articles →`}
-            </button>
-          )}
         </div>
       </div>
     </div>
@@ -5913,6 +6029,7 @@ export default function StockScreener(){
         .cc-chip:not(:disabled):active{transform:scale(.95)}
         .cc-chip:focus-visible,.cc-send:focus-visible{outline:2px solid ${T.accent};outline-offset:2px}
         .cc-chip.picked{animation:ccPick .6s ease;background:${T.accentBg}!important;border-color:${T.accent}!important;color:${T.accent}!important}
+        .pl-car::-webkit-scrollbar{display:none}
         .cc-input{transition:border-color .15s ease,box-shadow .15s ease,background .15s ease}
         .cc-input::placeholder{color:${T.textSub};opacity:.8}
         .cc-input:hover{border-color:${T.accent}88!important}
@@ -5969,7 +6086,9 @@ export default function StockScreener(){
       <div role="tabpanel" style={{display:sec==="home"?"block":"none"}}>
         <SubPills T={T} value={homeSub} onChange={setHomeSub} items={[["brief","Market brief"],["earnings","Earnings",Object.keys(earnMap).length||null]]}/>
         <div style={{display:homeSub==="brief"?"block":"none"}}>
-          <DailyBrief indices={indices} stocks={allStocks} news={mktNews} T={T}/>
+          <DailyBrief indices={indices} stocks={allStocks} news={mktNews} T={T}
+            before={<MarketPulse part="top" indices={indices} stocks={allStocks} symbols={allSymbols} onPick={pickSymbol} T={T}/>}
+            after={<MarketPulse part="bottom" indices={indices} stocks={allStocks} symbols={allSymbols} onPick={pickSymbol} T={T}/>}/>
           <IntelligenceFeed stocks={allStocks} news={mktNews} symbols={allSymbols} T={T}/>
         </div>
         <div style={{display:homeSub==="earnings"?"block":"none"}}>
