@@ -11,7 +11,7 @@ const KEY_OK = (res) => {
   return KEY;
 };
 // Finnhub sometimes returns a generic publisher logo instead of a story photo; treat those as "no image"
-const goodImg = (u) => (typeof u === "string" && /^https?:\/\//.test(u) && !/logo|placeholder|default|favicon/i.test(u)) ? u : "";
+const goodImg = (u) => (typeof u === "string" && /^https?:\/\//.test(u) && !/logo|placeholder|default|favicon|yimg\.com\/rz\/stage|_h_p_finance|static2\.finnhub/i.test(u)) ? u : "";
 const shape = (n, extra) => Object.assign({
   id: n.id,
   title: n.headline,

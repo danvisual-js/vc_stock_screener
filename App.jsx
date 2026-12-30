@@ -381,6 +381,10 @@ const PULSE_CACHE={t:0,gen:null,key:"",wl:null};const PULSE_INFLIGHT={};
 const agoStr=ts=>{if(!ts)return"";const m=Math.max(0,Math.round((Date.now()/1000-ts)/60));return m<1?"now":m<60?`${m}m`:m<1440?`${Math.round(m/60)}h`:`${Math.round(m/1440)}d`;};
 const tickerIn=(title,syms)=>{const out=[];const t=" "+(title||"")+" ";syms.forEach(sy=>{if(new RegExp("[^A-Za-z]"+sy.replace(/[.\-]/g,"\\$&")+"(?![A-Za-z])").test(t))out.push(sy);});return out;};
 
+const MKT_WORDS=/\b(stocks?|shares|market|markets|wall street|s&p|nasdaq|dow|fed|federal reserve|rates?|yields?|treasur(y|ies)|inflation|cpi|jobs|payrolls|economy|economic|gdp|earnings|profit|revenue|oil|crude|gold|dollar|tariffs?|bank|banks|ipo|merger|acquisition|bitcoin|crypto|rally|selloff|sell-off|recession|guidance|analyst|downgrade|upgrade|ai chips?|chipmaker)\b/i;
+const MKT_SRC=/cnbc|marketwatch|bloomberg|wsj|wall street journal|barron|yahoo|investor|morningstar|seeking alpha|fortune|reuters/i;
+const mktScore=n=>{const t=(n.title||"")+" "+(n.summary||"");return(MKT_WORDS.test(t)?3:0)+(MKT_SRC.test(n.publisher||"")?1:0)+(n.image?1:0);};
+const coWord=nm=>{const w=String(nm||"").replace(/[,.]/g," ").split(/\s+/).filter(x=>x.length>2&&!/^(inc|corp|corporation|company|holdings|group|the|ltd|plc|class)$/i.test(x))[0];return w||"";};
 function usePulseNews(symbols,stocks){
   const movers=useMemo(()=>[...stocks].filter(x=>x.p>0&&x.pc>0).sort((a,b)=>Math.abs(pct(b.p,b.pc))-Math.abs(pct(a.p,a.pc))).slice(0,6).map(x=>x.s),[stocks]);
   const key=movers.join(",");
@@ -507,11 +511,16 @@ function PulseWatch({stocks,wlNews,genNews,watch,onPick,T}){
   );
 }
 
-function MarketPulse({indices,stocks,symbols,onPick,T,part}){
-  const {gen,wl}=usePulseNews(symbols,stocks);
+function MarketPulse({indices,stocks,symbols,names,onPick,T,part}){
+  const {gen,wl:wlRaw}=usePulseNews(symbols,stocks);
+  // company news feeds tag loosely; keep stories that actually name the company or ticker when there are enough
+  const wl=useMemo(()=>{const arr=(wlRaw||[]);if(!arr.length)return arr;const hit=arr.filter(n=>(n.symbols||[]).some(sy=>{const t=(n.title||"")+" "+(n.summary||"");const co=coWord(names&&names[sy]);return tickerIn(n.title,[sy]).length||(co&&new RegExp("\\b"+co,"i").test(t));}));return hit.length>=2?hit:arr;},[wlRaw,names]);
   const watch=symbols;
   const stories=useMemo(()=>{
-    const all=[...(gen||[])].filter(n=>n.title&&n.link);
+    // market-relevant stories first (rates, earnings, indexes, oil...), photo stories ahead of text-only within a tier
+    const base=(gen||[]).filter(n=>n.title&&n.link).map(n=>({n,sc:mktScore(n)}));
+    const rel=base.filter(x=>x.sc>=3);
+    const all=(rel.length>=4?rel:base).sort((a,b)=>b.sc-a.sc||b.n.providerPublishTime-a.n.providerPublishTime).map(x=>x.n);
     const withImg=all.filter(n=>n.image),noImg=all.filter(n=>!n.image);
     // lead with photo stories, then top up with text-only; blend in one or two stories about your own stocks
     const mine=(wl||[]).filter(n=>n.title&&n.link).slice(0,3);
@@ -6087,8 +6096,8 @@ export default function StockScreener(){
         <SubPills T={T} value={homeSub} onChange={setHomeSub} items={[["brief","Market brief"],["earnings","Earnings",Object.keys(earnMap).length||null]]}/>
         <div style={{display:homeSub==="brief"?"block":"none"}}>
           <DailyBrief indices={indices} stocks={allStocks} news={mktNews} T={T}
-            before={<MarketPulse part="top" indices={indices} stocks={allStocks} symbols={allSymbols} onPick={pickSymbol} T={T}/>}
-            after={<MarketPulse part="bottom" indices={indices} stocks={allStocks} symbols={allSymbols} onPick={pickSymbol} T={T}/>}/>
+            before={<MarketPulse part="top" indices={indices} stocks={allStocks} symbols={allSymbols} names={names} onPick={pickSymbol} T={T}/>}
+            after={<MarketPulse part="bottom" indices={indices} stocks={allStocks} symbols={allSymbols} names={names} onPick={pickSymbol} T={T}/>}/>
           <IntelligenceFeed stocks={allStocks} news={mktNews} symbols={allSymbols} T={T}/>
         </div>
         <div style={{display:homeSub==="earnings"?"block":"none"}}>
